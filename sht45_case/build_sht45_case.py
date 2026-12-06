@@ -241,6 +241,17 @@ def write_stl(m, path):
 def on_bed(m):
     return m.translate([0, 0, -m.bounding_box()[2]])
 
+def islands(p, lh=0.1):
+    """layer regions with nothing below them (what the slicer reports as floating regions)"""
+    p = on_bed(p); top = p.bounding_box()[5]; out = []
+    z, prev = lh / 2, None
+    while z < top:
+        cs = p.slice(z)
+        if prev is not None:
+            out += [(round(z, 2), c.bounds()) for c in cs.decompose() if (c ^ prev).area() < 1e-3]
+        prev, z = cs, z + lh
+    return out
+
 if __name__ == "__main__":
     body, lid = make_body(), make_lid()
     print(f"H={H:.1f}  louvers/side={len(slot_levels())}")
@@ -254,5 +265,5 @@ if __name__ == "__main__":
     for name, p in parts.items():
         bb = p.bounding_box()
         print(f"{name:22s} status={p.status()} genus={p.genus()} vol={p.volume() / 1000:.2f} cm3 "
-              f"size={bb[3] - bb[0]:.1f} x {bb[4] - bb[1]:.1f} x {bb[5] - bb[2]:.1f}")
+              f"size={bb[3] - bb[0]:.1f} x {bb[4] - bb[1]:.1f} x {bb[5] - bb[2]:.1f} floating regions={len(islands(p))}")
         write_stl(p, os.path.join(OUT, name))
