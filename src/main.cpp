@@ -568,7 +568,7 @@ uint32_t dhtRestUntil = 0, dhtRests = 0;
 enum DhtAutoRst : uint32_t { DAR_NONE, DAR_PENDING, DAR_HELPED, DAR_NO_HELP };
 const char *const DAR_TEXT[] = {"-", "pending", "helped", "did not help"};
 RTC_NOINIT_ATTR uint32_t darMagic, darEpoch, darState;
-constexpr uint32_t DAR_MAGIC = 0x44415231;
+constexpr uint32_t DAR_MAGIC = 0x44415232;   // changed once to drop the state of a test run
 constexpr uint32_t DAR_AFTER_S = 300, DAR_MIN_GAP_S = 6UL * 3600UL;
 bool darThisBoot = false;            // this boot was such a restart
 void persistAll();
