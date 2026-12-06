@@ -3,10 +3,9 @@
 connected with Dupont jumpers on the 5-pin header. Two printed parts, no screws, no glue:
 
   sht45_case_body.stl  louvered body with roof, board snaps in under the roof, hinge tongue for the pole clip
-  sht45_case_lid.stl   bottom lid with air slots, snap-on hinge pin and snap latch
+  sht45_case_lid.stl   bottom lid with air slots, snap-on hinge knuckles and snap latch
 
-The lid hinges on the -x side (snap hinge: lid pin clicks into two open C-knuckles on the body, pushed in
-sideways from outside), and closes with a spring tab on the +x side that clicks over a ridge on the body.
+The lid hinges on the -x side (snap hinge: two open C-knuckles on the lid click onto a pin on the body from below), and closes with a spring tab on the +x side that clicks over a ridge on the body.
 Cables leave through a notch in the bottom edge of the -y wall (directly below the header); the closed lid
 closes the notch from below. Pole mount: existing cam/case/pole_clip_19mm.stl + M3x16 + M3 nut.
 
@@ -53,16 +52,17 @@ NOTCH_W, NOTCH_H = 9.0, 4.5                 # cable exit in the -y wall, centred
 LID_T, LIP_H, LIP_T, LIP_CLR = 2.0, 2.5, 1.2, 0.25
 LID_SLOT_W, LID_SLOT_P = 1.6, 3.2
 
-# snap hinge (axis along y, outside the -x wall)
+# snap hinge (axis along y, outside the -x wall): pin on the body between three cheeks,
+# two open C-knuckles on the lid snap onto it from below (mouth facing up, so both C arms grow upwards in print)
 X_W = -OUT_X / 2
-X_A, Z_A = X_W - 2.6, -0.7
-HP_R = 1.4                                  # pin on the lid (bottom flattened on the print bed)
-HC_RI, HC_RO = 1.55, 2.85                   # C-knuckles on the body
+HC_RI, HC_RO = 1.55, 2.75                   # C-knuckles on the lid, bottom resting on the print bed
+X_A, Z_A = X_W - 3.0, HC_RO - LID_T         # hinge axis
+HP_R, HP_FLAT = 1.4, 1.26                   # pin, flat on its upper side (= bridge underside when the body prints upside down)
 H_MOUTH = 1.2                               # half width of the knuckle mouth (pin dia 2.8 -> 2.4 mouth)
-EAR_R = 2.4
+EAR_R = 2.4                                 # body cheeks holding the pin
 H_G = 0.3
 EAR_W, KN_W = 3.0, 6.0
-# y bands: ear | knuckle | ear | knuckle | ear
+# y bands: cheek (body) | knuckle (lid) | cheek | knuckle | cheek
 _b, _y = [], -(3 * EAR_W + 2 * KN_W + 4 * H_G) / 2
 for kind, w in (("e", EAR_W), ("k", KN_W), ("e", EAR_W), ("k", KN_W), ("e", EAR_W)):
     _b.append((kind, _y, _y + w)); _y += w + H_G
@@ -158,15 +158,13 @@ def make_body():
     w, r = NOTCH_W / 2, 2.0
     notch = CrossSection([np.array(ccw([(-w, -1), (w, -1), (w, NOTCH_H - r), (w - r, NOTCH_H), (-w + r, NOTCH_H), (-w, NOTCH_H - r)]))])
     m -= notch.extrude(WALL + 2).transform(np.array([[1, 0, 0, 0], [0, 0, 1, -OUT_Y / 2 - 1], [0, 1, 0, 0]], dtype=np.float64))
-    # hinge: two open C-knuckles on the -x wall, mouth facing outwards (-x)
-    for y0, y1 in KNUCKLES:
-        k = prism_y(circ(X_A, Z_A, HC_RO), y0, y1)
-        ax, az = X_A - 2.0, Z_A + 2.0                               # gusset, 45 deg top face (support-free upside down)
-        k += prism_y([(ax, az), (X_W + 0.6, 0.0), (X_W + 0.6, az + (X_W + 0.6 - ax))], y0, y1)
-        k -= prism_y(circ(X_A, Z_A, HC_RI), y0 - 1, y1 + 1)
-        k -= prism_y([(X_A, Z_A - H_MOUTH), (X_A - 1.6, Z_A - H_MOUTH), (X_A - 3.4, Z_A - H_MOUTH - 1.0),
-                      (X_A - 3.4, Z_A + H_MOUTH + 1.0), (X_A - 1.6, Z_A + H_MOUTH), (X_A, Z_A + H_MOUTH)], y0 - 1, y1 + 1)
-        m += k
+    # hinge: three cheeks on the -x wall carrying the pin
+    for y0, y1 in EARS:
+        m += prism_y(circ(X_A, Z_A, EAR_R), y0, y1)
+        gx, gz = X_A - 1.7, Z_A + 1.7                               # gusset, 45 deg top face (support-free upside down)
+        m += prism_y([(gx, gz), (X_A, Z_A), (X_A + 2.0, 0.05), (X_W + 0.6, 0.05),
+                      (X_W + 0.6, gz + (X_W + 0.6 - gx))], y0, y1)
+    m += prism_y(circ(X_A, Z_A, HP_R), PIN_Y0 + 0.3, PIN_Y1 - 0.3) ^ box(-100, 100, -100, 100, -100, Z_A + HP_FLAT)
     # latch ridge on the +x wall
     m += prism_y([(X_E - 0.2, RIDGE_Z0), (X_E + RIDGE_P, RIDGE_Z1), (X_E - 0.2, RIDGE_Z1)], -LATCH_W / 2, LATCH_W / 2)
     # hinge tongue for the pole clip on the +y wall, flush with the roof top
@@ -198,14 +196,16 @@ def make_lid():
     top_ch = prism_x([(lh / 2 - LIP_T - 0.1, LIP_H + 0.1), (lh / 2 + 0.1, LIP_H + 0.1), (lh / 2 + 0.1, LIP_H - 0.6)], -OUT_X, OUT_X)
     lip -= top_ch + top_ch.mirror([0, 1, 0])
     m += lip
-    # hinge: ears with the pin, clearance around the body knuckles
-    for y0, y1 in KNUCKLES:
-        m -= prism_y(circ(X_A, Z_A, HC_RO + 0.35), y0 - H_G, y1 + H_G)
+    # hinge: two open C-knuckles (mouth up) joined to the plate, clearance around the body cheeks
     for y0, y1 in EARS:
-        e = prism_y(circ(X_A, Z_A, EAR_R), y0, y1) + box(X_A, X_W + 1.0, y0, y1, -LID_T, 0)
-        m += e
-    m += prism_y(circ(X_A, Z_A, HP_R), PIN_Y0 + 0.5, PIN_Y1 - 0.5)
-    m ^= box(-100, 100, -100, 100, -LID_T, 100)                     # flat on the bed (also flattens the pin bottom)
+        m -= prism_y(circ(X_A, Z_A, EAR_R + 0.35), y0 - H_G, y1 + H_G)
+    for y0, y1 in KNUCKLES:
+        k = prism_y(circ(X_A, Z_A, HC_RO), y0, y1) + box(X_A, X_W + 1.0, y0, y1, -LID_T, 0)
+        k -= prism_y(circ(X_A, Z_A, HC_RI), y0 - 1, y1 + 1)
+        k -= prism_y([(X_A - H_MOUTH, Z_A), (X_A + H_MOUTH, Z_A), (X_A + H_MOUTH, Z_A + 1.3), (X_A + 2.4, Z_A + 3.2),
+                      (X_A - 2.4, Z_A + 3.2), (X_A - H_MOUTH, Z_A + 1.3)], y0 - 1, y1 + 1)
+        m += k
+    m ^= box(-100, 100, -100, 100, -LID_T, 100)                     # flat on the bed
     # latch: spring tab with hook lip and finger grip
     xi = X_E + RIDGE_P + TAB_CLR
     xo = xi + TAB_T
