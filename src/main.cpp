@@ -13,6 +13,11 @@
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <esp_adc_cal.h>
+#include <esp_attr.h>
+#include <esp_core_dump.h>
+#include <esp_spi_flash.h>
+#include <lwip/sockets.h>
+#include <errno.h>
 #include <WiFiClientSecure.h>
 #include <UniversalTelegramBot.h>
 #include <ArduinoJson.h>
@@ -43,6 +48,15 @@ Preferences prefs;
 bool oledOk = false;
 bool apActive = false;
 bool bootMsgSent = false;
+
+// ----------------------------------------------------------------------------
+//  Crash diagnostics: which part of loop() was running when the chip reset. Kept in RTC
+//  memory, which survives a watchdog / crash reset (not a power cut). Shown in /data.
+// ----------------------------------------------------------------------------
+RTC_NOINIT_ATTR uint32_t bcMagic, bcStage, bcUptime;
+constexpr uint32_t BC_MAGIC = 0x42435331;
+uint32_t lastStage = 0, lastUptime = 0;   // values from before the last reset
+inline void stage(uint32_t s) { bcStage = s; bcUptime = millis() / 1000; }
 
 // ----------------------------------------------------------------------------
 //  Rolling 10 s average (1 sample per second)
@@ -172,12 +186,16 @@ void pollCamLink() {
 // and does the work afterwards, so this never blocks for long).
 bool camRequestPhoto() {
   if (!camOnline()) return false;
+  uint32_t prev = bcStage;
+  stage(50);
   WiFiClient c;
-  if (!c.connect(cam.ip, 80, 1500)) return false;
+  if (!c.connect(cam.ip, 80, 1500)) { stage(prev); return false; }
+  stage(51);
   c.print("POST /api/telegram-photo HTTP/1.1\r\nHost: " CAM_HOSTNAME "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
   c.setTimeout(3);                       // seconds
   String status = c.readStringUntil('\n');
   c.stop();
+  stage(prev);
   return status.indexOf(" 200") > 0;
 }
 
@@ -326,8 +344,12 @@ bool tgSendTo(const String &chatId, const String &msg, const char *parseMode = "
   payload["chat_id"] = chatId;
   payload["text"] = msg;
   if (strlen(parseMode)) payload["parse_mode"] = parseMode;
+  uint32_t prev = bcStage;
+  stage(40);
   String response = bot.sendPostToTelegram(bot.buildCommand("sendMessage"), payload);
+  stage(41);
   tgClient.stop();
+  stage(prev);
   feedWdt();
   bool ok = bot.checkForOkResponse(response);
   tgResult(ok || response.length() > 0);   // any answer means the internet works
@@ -378,12 +400,15 @@ void pollTelegram() {
   feedWdt();
   // getUpdates() returns 0 on errors too, so connect here first to know if Telegram is
   // reachable at all (the library reuses an open connection).
+  stage(30);
   bool reachable = tgClient.connected() || tgClient.connect("api.telegram.org", 443);
   tgResult(reachable);
-  if (!reachable) { tgClient.stop(); feedWdt(); return; }
+  if (!reachable) { stage(34); tgClient.stop(); feedWdt(); return; }
+  stage(31);
   int n = bot.getUpdates(bot.last_message_received + 1);
   for (int round = 0; n; round++) {
     feedWdt();
+    stage(32);
     for (int i = 0; i < n; i++) {
       telegramMessage &m = bot.messages[i];
       if (m.chat_id != TELEGRAM_CHAT_ID) {
@@ -412,8 +437,10 @@ void pollTelegram() {
     }
     // bounded: never get stuck in here. Only fetch more if they will be handled too,
     // getUpdates() already marks them as read.
+    stage(33);
     n = round < 4 ? bot.getUpdates(bot.last_message_received + 1) : 0;
   }
+  stage(34);
   tgClient.stop();   // frees ~40 KB of TLS buffers until the next poll
   feedWdt();
 }
@@ -857,6 +884,10 @@ void handleData() {
   d["dhtErrors"] = dhtErrors;
   d["warmingUp"] = samples < AVG_N;
   d["resetReason"] = resetReasonText();
+  d["lastStage"] = lastStage;
+  d["lastUptime"] = lastUptime;
+  size_t cdAddr = 0, cdSize = 0;
+  d["coredump"] = esp_core_dump_image_get(&cdAddr, &cdSize) == ESP_OK ? cdSize : 0;
 
   JsonObject c = d["cam"].to<JsonObject>();
   c["online"] = camOnline();
@@ -881,11 +912,29 @@ void handleData() {
   server.send(200, "application/json", out);
 }
 
+// Writes to the current web client, but never for longer than timeoutMs in total.
+// WiFiClient::write() waits up to 10 s per call as soon as the browser stops acknowledging
+// (phone sleeps / drops off the weak WiFi mid-transfer). The old chunked /history did ~25
+// such writes and kept loop() stuck for over 90 s -> task watchdog reset (seen in a core dump).
+bool sendBounded(const char *buf, size_t len, uint32_t timeoutMs) {
+  int fd = server.client().fd();
+  uint32_t t0 = millis();
+  while (len) {
+    if (fd < 0 || millis() - t0 >= timeoutMs) return false;
+    int n = lwip_send(fd, buf, len, MSG_DONTWAIT);
+    if (n > 0) { buf += n; len -= n; continue; }
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return false;   // connection gone
+    delay(5);   // send buffer full: wait for the browser to acknowledge
+  }
+  return true;
+}
+
 void handleHistory() {
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "application/json", "");
-  server.sendContent("[");
-  String chunk;
+  stage(60);
+  // built in RAM (~8 KB) and sent in one go with a time limit, see sendBounded()
+  String out;
+  out.reserve(histCount * 28 + 8);
+  out = "[";
   int start = (histHead - histCount + HIST_N) % HIST_N;
   // points recorded before NTP sync have t = 0; once the history has real timestamps they
   // would break the chart's time axis, so leave them out
@@ -894,22 +943,37 @@ void handleHistory() {
   for (int i = 0; i < histCount; i++) {
     const HistPoint &p = hist[(start + i) % HIST_N];
     if (newestTimed && p.t == 0) continue;
-    chunk += first ? "[" : ",[";
+    out += first ? "[" : ",[";
     first = false;
-    chunk += String(p.t) + ",";
-    chunk += (p.soil == NO_VAL ? String("null") : String(p.soil)) + ",";
-    chunk += (p.temp10 == NO_VAL ? String("null") : String(p.temp10 / 10.0f, 1)) + ",";
-    chunk += (p.hum10 == NO_VAL ? String("null") : String(p.hum10 / 10.0f, 1)) + "]";
-    if (chunk.length() > 1024) {
-      feedWdt();
-      if (!server.client().connected()) return;   // browser gone (e.g. phone left the WiFi)
-      server.sendContent(chunk);
-      chunk = "";
-    }
+    out += String(p.t) + ",";
+    out += (p.soil == NO_VAL ? String("null") : String(p.soil)) + ",";
+    out += (p.temp10 == NO_VAL ? String("null") : String(p.temp10 / 10.0f, 1)) + ",";
+    out += (p.hum10 == NO_VAL ? String("null") : String(p.hum10 / 10.0f, 1)) + "]";
   }
-  chunk += "]";
-  server.sendContent(chunk);
-  server.sendContent("");
+  out += "]";
+  server.setContentLength(out.length());
+  server.send(200, "application/json", "");   // header only (fits the empty send buffer at once)
+  stage(61);
+  sendBounded(out.c_str(), out.length(), 8000);
+}
+
+// Raw core dump the ESP-IDF wrote to the flash partition on the last crash / watchdog reset
+// (ELF format, read with esp-coredump / gdb against the matching firmware.elf).
+void handleCoreDump() {
+  size_t addr = 0, size = 0;
+  if (esp_core_dump_image_get(&addr, &size) != ESP_OK || size == 0) {
+    server.send(404, "text/plain", "no core dump");
+    return;
+  }
+  server.setContentLength(size);
+  server.send(200, "application/octet-stream", "");
+  static uint8_t buf[1024];
+  for (size_t off = 0; off < size; off += sizeof(buf)) {
+    size_t n = min(sizeof(buf), size - off);
+    if (spi_flash_read(addr + off, buf, n) != ESP_OK) return;
+    feedWdt();
+    if (!sendBounded((const char *)buf, n, 5000)) return;
+  }
 }
 
 void sendResult(bool ok, const String &msg) {
@@ -968,9 +1032,14 @@ void handleTelegramTest() {
 }
 
 void setupWeb() {
-  server.on("/", HTTP_GET, [] { server.send_P(200, "text/html", INDEX_HTML); });
+  server.on("/", HTTP_GET, [] {   // 17 KB: same time limit as /history, see sendBounded()
+    server.setContentLength(sizeof(INDEX_HTML) - 1);
+    server.send(200, "text/html", "");
+    sendBounded(INDEX_HTML, sizeof(INDEX_HTML) - 1, 15000);
+  });
   server.on("/data", HTTP_GET, handleData);
   server.on("/history", HTTP_GET, handleHistory);
+  server.on("/coredump", HTTP_GET, handleCoreDump);
   server.on("/api/calibrate", HTTP_POST, handleCalibrate);
   server.on("/api/reset-minmax", HTTP_POST, handleResetMinMax);
   server.on("/api/settings", HTTP_POST, handleSettings);
@@ -1063,6 +1132,13 @@ void setup() {
   delay(200);
   Serial.println("\n=== Green Guardian ===");
   Serial.printf("Reset reason: %s\n", resetReasonText());
+  if (bcMagic == BC_MAGIC && esp_reset_reason() != ESP_RST_POWERON) {
+    lastStage = bcStage;
+    lastUptime = bcUptime;
+    Serial.printf("Before reset: stage %u, uptime %u s\n", lastStage, lastUptime);
+  }
+  bcMagic = BC_MAGIC;
+  stage(1);
 
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_SOIL, ADC_11db);
@@ -1127,12 +1203,17 @@ void loop() {
   uint32_t now = millis();
 
   feedWdt();
+  stage(10);
   server.handleClient();
+  stage(11);
   ArduinoOTA.handle();
 
+  stage(12);
   if (now - tSample >= 1000) { tSample = now; sampleSensors(); }
+  stage(13);
   if (now - tCam >= 250) { tCam = now; pollCamLink(); }
 
+  stage(14);
   if (oledOk) {
     if (now - tPage >= 3000) {
       tPage = now;
@@ -1148,13 +1229,24 @@ void loop() {
     }
   }
 
+  stage(15);
   if (samples >= AVG_N && (!histSeeded || now - tHist >= HIST_INTERVAL_MS)) {
     tHist = now; histSeeded = true; recordHistory();
   }
+  stage(16);
   if (now - tWater >= 30000) { tWater = now; checkWatering(); }
-  if (now - tAlert >= 10000) { tAlert = now; maintainWifi(); checkAlerts(); }
+  if (now - tAlert >= 10000) {
+    tAlert = now;
+    stage(17); maintainWifi();
+    stage(18); checkAlerts();
+  }
+  stage(19);
   if (now - tDaily >= 30000) { tDaily = now; checkDailyReport(); }
+  stage(20);
   if (now - tTg >= 8000) { tTg = now; pollTelegram(); }
+  stage(21);
   if (now - tHeap >= 60000) { tHeap = now; checkHeap(); }
+  stage(22);
   if (now - tPersist >= 15UL * 60UL * 1000UL) { tPersist = now; persistAll(); }
+  stage(0);
 }
