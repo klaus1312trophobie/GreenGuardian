@@ -4,8 +4,9 @@ Umschließt nur den Elektronikkopf, die Sonde geht durch einen Schlitz in die Er
 
 | Datei | Inhalt |
 |---|---|
-| `soil_case_plate.stl` | beide Teile auf einer Platte, druckfertig ausgerichtet |
+| `soil_case_plate.stl` | alle Teile inkl. Stopfen auf einer Platte, druckfertig ausgerichtet |
 | `soil_case_base.stl` / `soil_case_cover.stl` | Einzelteile |
+| `soil_case_plugs.stl` | 4 Stopfen für Füllloch + Entlüftung (2 nötig, 2 Ersatz) |
 | `build_soil_case.py` | Modell (Python + manifold3d), erzeugt die STLs neu |
 
 Außenmaß 47,8 × 20,6 × 13 mm (mit Rasthaken 23,7 mm breit).
@@ -31,7 +32,7 @@ Warum so: Eine gedruckte Kabelverschraubung dichtet bei vier dünnen Einzellitze
 1. JST-Kabel einstecken, Platine aufs Unterteil legen (Stifte durch die Löcher).
 2. Etwas Silikon in beide Kammern im Unterteil, rund um Platine und Litzen.
 3. Deckel aufdrücken, die vier Haken rasten hörbar ein.
-4. Über die Füllöffnung im Deckel (große Bohrung) nachspritzen, bis an der kleinen Entlüftung Silikon kommt. 24 h aushärten lassen.
+4. Über die Füllöffnung im Deckel (große Bohrung) nachspritzen, bis an der kleinen Entlüftung Silikon kommt. Dann pro Kammer einen Stopfen eindrücken (großer Zapfen ins Füllloch, kleiner in die Entlüftung), überquellendes Silikon abwischen. 24 h aushärten lassen.
 
 Öffnen: Haken mit dem Fingernagel nach außen ziehen, Silikon mit Cutter an der Fuge trennen.
 

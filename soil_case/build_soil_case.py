@@ -6,7 +6,8 @@ Two printed parts, snap closure (no screws, no glue for the closure):
 
   soil_case_base.stl   tray: board lies flat on its floor, two pins through the mounting holes, four snap hooks
   soil_case_cover.stl  cover over the components: sockets press the board onto the pins, pockets for the hooks
-  soil_case_plate.stl  both parts side by side in print orientation (one print job)
+  soil_case_plugs.stl  4 press-in stoppers for fill port + vent (2 needed, 2 spare)
+  soil_case_plate.stl  everything side by side in print orientation (one print job)
 
 Sealing concept (see README.md): the case has two small potting chambers, one at each passage.
   probe end : the board runs through a slot in a double wall; the chamber between the walls is filled
@@ -66,6 +67,8 @@ LIP_T, LIP_CLR, LIP_H = 1.0, 0.2, 1.2
 PIN_R, SOCK_R, SOCK_BORE = 1.1, 2.2, 1.3
 
 PORT_R, VENT_R = 1.5, 0.75
+PORT_Y, VENT_Y = YC + 4.5, YC - 5.5
+PLUG_CLR, PLUG_PEG_L, PLUG_HEAD_T, PLUG_RIM = 0.1, 1.6, 1.0, 1.0   # press-fit stoppers for port + vent
 
 # snap hooks on the long sides
 HOOK_X = (2.0, 18.5)
@@ -146,8 +149,8 @@ def make_cover():
     # fill ports + vents in the roof
     for xs in (X_C2, X_C3):
         xc = (xs[0] + xs[1]) / 2
-        m -= cyl(xc, YC + 4.5, PORT_R, ZR - 1, ZT + 1)
-        m -= cyl(xc, YC - 5.5, VENT_R, ZR - 1, ZT + 1)
+        m -= cyl(xc, PORT_Y, PORT_R, ZR - 1, ZT + 1)
+        m -= cyl(xc, VENT_Y, VENT_R, ZR - 1, ZT + 1)
     # pockets for the hook lips
     for s in (1, -1):
         for hx in HOOK_X:
@@ -156,6 +159,20 @@ def make_cover():
                           (yw + s, POCKET_Z + POCKET_H)], hx - HOOK_W / 2 - 0.3, hx + HOOK_W / 2 + 0.3)
             # lead-in chamfer at the bottom edge so the lips ride up
             m -= prism_x([(yw + s, ZS - 0.1), (yw - s * 0.6, ZS - 0.1), (yw + s, ZS + 1.5)], hx - HOOK_W / 2 - 0.3, hx + HOOK_W / 2 + 0.3)
+    return m
+
+
+# ----------------------------------------------------------------------------- plugs for the fill port + vent
+def make_plug(xc=0.0):
+    """one stopper per chamber, use orientation (head on the roof at z = ZT, pegs pointing down into port and vent)"""
+    head = CrossSection.batch_hull([CrossSection.circle(PORT_R + PLUG_RIM).translate([xc, PORT_Y]),
+                                    CrossSection.circle(VENT_R + PLUG_RIM).translate([xc, VENT_Y])])
+    m = head.extrude(PLUG_HEAD_T - 0.4).translate([0, 0, ZT + 0.4])
+    m += head.offset(-0.4, JoinType.Round).extrude(0.4).translate([0, 0, ZT + PLUG_HEAD_T - 0.4]) + head.extrude(0.4).translate([0, 0, ZT])
+    for y, r in ((PORT_Y, PORT_R), (VENT_Y, VENT_R)):
+        rp = r - PLUG_CLR
+        m += cyl(xc, y, rp, ZT - PLUG_PEG_L + 0.4, ZT + 0.01)
+        m += cyl(xc, y, rp - 0.3, ZT - PLUG_PEG_L, ZT - PLUG_PEG_L + 0.4, rp)      # lead-in chamfer
     return m
 
 
@@ -214,7 +231,14 @@ if __name__ == "__main__":
           f"connector/base {(base ^ parts_dummy()).volume():.3f}")
     # hook lips must sit inside the pockets: cover lifted by 0.2 must collide with base (= hooks hold)
     print(f"hooks hold: lifted 0.3 mm -> overlap {(base ^ cover.translate([0, 0, 0.3])).volume():.2f} mm3 (>0 means latched)")
-    parts = {"soil_case_base.stl": on_bed(base), "soil_case_cover.stl": on_bed(cover.rotate([180, 0, 0]))}
+    plugs = [make_plug((xs[0] + xs[1]) / 2) for xs in (X_C2, X_C3)]
+    print(f"plugs in place: overlap with cover {sum(((cover ^ p).volume() for p in plugs)):.3f} mm3")
+    plug_set = Manifold()
+    for i in range(4):                                               # 2 needed + 2 spares, head down
+        p = on_bed(make_plug().rotate([180, 0, 0]))
+        plug_set += p.translate([i * 8.0, 0, 0])
+    parts = {"soil_case_base.stl": on_bed(base), "soil_case_cover.stl": on_bed(cover.rotate([180, 0, 0])),
+             "soil_case_plugs.stl": plug_set}
     os.makedirs(OUT, exist_ok=True)
     for name, p in parts.items():
         bb = p.bounding_box()
@@ -226,6 +250,7 @@ if __name__ == "__main__":
     b, c = parts["soil_case_base.stl"], parts["soil_case_cover.stl"]
     bb, cb = b.bounding_box(), c.bounding_box()
     c = c.translate([(bb[0] + bb[3]) / 2 - (cb[0] + cb[3]) / 2, bb[4] - cb[1] + 6.0, 0])
-    plate = b + c
+    pl = parts["soil_case_plugs.stl"]; pb = pl.bounding_box(); cb = c.bounding_box()
+    plate = b + c + pl.translate([cb[0] - pb[0], cb[4] - pb[1] + 6.0, 0])
     print(f"soil_case_plate.stl floating={len(islands(plate))}")
     write_stl(plate, os.path.join(OUT, "soil_case_plate.stl"))
