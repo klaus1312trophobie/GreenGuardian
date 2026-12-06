@@ -267,3 +267,10 @@ if __name__ == "__main__":
         print(f"{name:22s} status={p.status()} genus={p.genus()} vol={p.volume() / 1000:.2f} cm3 "
               f"size={bb[3] - bb[0]:.1f} x {bb[4] - bb[1]:.1f} x {bb[5] - bb[2]:.1f} floating regions={len(islands(p))}")
         write_stl(p, os.path.join(OUT, name))
+    # both parts on one plate, side by side, each in its print orientation (one print job)
+    b, l = parts["sht45_case_body.stl"], parts["sht45_case_lid.stl"]
+    bb, lb = b.bounding_box(), l.bounding_box()
+    l = l.translate([bb[3] - lb[0] + 6.0, (bb[1] + bb[4]) / 2 - (lb[1] + lb[4]) / 2, 0])
+    plate = b + l
+    print(f"sht45_case_plate.stl   floating regions={len(islands(plate))}")
+    write_stl(plate, os.path.join(OUT, "sht45_case_plate.stl"))

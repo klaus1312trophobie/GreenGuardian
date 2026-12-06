@@ -4,6 +4,7 @@ Für das Adafruit SHT45-Breakout (#5665), Anschluss per Dupont an der Stiftleist
 
 - `sht45_case_body.stl` – Gehäuse mit Dach und Lamellen. Druck: Dach auf dem Bett, ohne Stützen.
 - `sht45_case_lid.stl` – Bodendeckel mit Luftschlitzen, zwei offenen Scharnieraugen und Schnappverschluss. Druck: so wie er liegt, ohne Stützen.
+- `sht45_case_plate.stl` – beide Teile nebeneinander in einer Datei, für einen einzigen Druckauftrag.
 - Halterung: `../cam/case/pole_clip_19mm.stl` (derselbe Clip wie bei der Kamera) + M3×16 + M3-Mutter, für eine senkrechte Stange.
 
 Maße der Platine aus der offiziellen Adafruit-EAGLE-Datei: 25,4 × 17,78 × 1,6 mm, Löcher 2,5 mm im Abstand 20,32 × 12,7 mm.
