@@ -559,8 +559,35 @@ uint8_t dhtRead(float &t, float &h) {
 }
 
 // After ~30 s without a good reading the sensor is left alone for 20 s (line released, no
-// start signals), like during a reboot, which is what brought it back so far.
+// start signals) before the next try.
 uint32_t dhtRestUntil = 0, dhtRests = 0;
+
+// So far only a power cut brought a hung DHT22 back. After 5 min without a good reading the
+// ESP restarts once (at most every 6 h) to find out whether a plain reset is enough; the
+// outcome is kept in RTC memory (survives the reset, not a power cut) and shown in /data.
+enum DhtAutoRst : uint32_t { DAR_NONE, DAR_PENDING, DAR_HELPED, DAR_NO_HELP };
+const char *const DAR_TEXT[] = {"-", "pending", "helped", "did not help"};
+RTC_NOINIT_ATTR uint32_t darMagic, darEpoch, darState;
+constexpr uint32_t DAR_MAGIC = 0x44415231;
+constexpr uint32_t DAR_AFTER_S = 300, DAR_MIN_GAP_S = 6UL * 3600UL;
+bool darThisBoot = false;            // this boot was such a restart
+void persistAll();
+
+void dhtAutoRestartCheck() {
+  if (darState == DAR_PENDING && millis() > 20000) {        // first boot after the restart
+    if (dhtFailStreak == 0 && dhtLastOkMs) darState = DAR_HELPED;
+    else if (millis() - dhtLastOkMs > 90000) darState = DAR_NO_HELP;
+  }
+  if (dhtFailStreak < DAR_AFTER_S || darState == DAR_PENDING || !timeValid()) return;
+  uint32_t now = (uint32_t)time(nullptr);
+  if (darEpoch && now - darEpoch < DAR_MIN_GAP_S) return;
+  Serial.println("DHT22 not responding for 5 min - restarting");
+  darEpoch = now;
+  darState = DAR_PENDING;
+  persistAll();
+  delay(200);
+  ESP.restart();
+}
 
 void sampleSensors() {
   bool resting = (int32_t)(millis() - dhtRestUntil) < 0;
@@ -594,6 +621,7 @@ void sampleSensors() {
     tempRing = Ring(); humRing = Ring();
     tempFilter = SpikeFilter(); humFilter = SpikeFilter();
   }
+  dhtAutoRestartCheck();
 
   int raw = readSoilRaw();
   if (rawFilter.accept(raw, 300)) {   // mV per second
@@ -972,6 +1000,8 @@ void handleData() {
   dd["okAgo"] = (millis() - dhtLastOkMs) / 1000;
   dd["streak"] = dhtFailStreak;
   dd["rests"] = dhtRests;
+  dd["autoRestart"] = DAR_TEXT[darState <= DAR_NO_HELP ? darState : 0];
+  dd["autoRestartAt"] = darEpoch;
   d["warmingUp"] = samples < AVG_N;
   d["resetReason"] = resetReasonText();
   d["lastStage"] = lastStage;
@@ -1210,7 +1240,8 @@ void maintainWifi() {
   }
   if (!bootMsgSent && WiFi.status() == WL_CONNECTED && tgEnabled()) {
     bootMsgSent = tgSend("🌱 <b>Green Guardian is online</b>\nDashboard: http://" + WiFi.localIP().toString() +
-                         "\nReset reason: " + String(resetReasonText()) + "\nSend /help for commands.");
+                         "\nReset reason: " + String(resetReasonText()) +
+                         (darThisBoot ? " (DHT22 not responding for 5 min)" : "") + "\nSend /help for commands.");
   }
 }
 
@@ -1229,6 +1260,10 @@ void setup() {
   }
   bcMagic = BC_MAGIC;
   stage(1);
+  if (darMagic != DAR_MAGIC || esp_reset_reason() == ESP_RST_POWERON || darState > DAR_NO_HELP) {
+    darMagic = DAR_MAGIC; darEpoch = 0; darState = DAR_NONE;   // power cut: start over
+  }
+  darThisBoot = darState == DAR_PENDING;
 
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_SOIL, ADC_11db);
