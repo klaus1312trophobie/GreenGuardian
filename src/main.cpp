@@ -16,6 +16,8 @@
 #include <esp_attr.h>
 #include <esp_core_dump.h>
 #include <esp_spi_flash.h>
+#include <hal/cpu_hal.h>
+#include <soc/gpio_struct.h>
 #include <lwip/sockets.h>
 #include <errno.h>
 #include <WiFiClientSecure.h>
@@ -490,9 +492,86 @@ constexpr uint32_t DHT_HOLD_MS = 60000;
 uint32_t dhtLastOkMs = 0;
 uint32_t dhtFailStreak = 0;
 
+// ----------------------------------------------------------------------------
+//  DHT22 read with a failure reason. Same protocol and timing as the Adafruit library
+//  (which only says "failed"), so a dropout shows *how* the sensor failed:
+//  line stuck low / no answer at all / answer breaks off / garbled data.
+// ----------------------------------------------------------------------------
+enum DhtResult : uint8_t { DHT_OK, DHT_BUS_LOW, DHT_NO_ACK, DHT_ACK_BROKEN, DHT_BIT_TIMEOUT, DHT_CHECKSUM, DHT_RESULTS };
+const char *const DHT_RESULT_TEXT[DHT_RESULTS] = {"ok", "line stuck low", "no answer", "answer broke off",
+                                                   "data broke off", "checksum"};
+uint32_t dhtResultCount[DHT_RESULTS];
+uint8_t dhtLastFail = DHT_OK;
+uint32_t dhtLastFailMs = 0;
+float dhtT = NAN, dhtH = NAN;        // last read, reused in between (the DHT22 needs 2 s between reads)
+uint32_t dhtReadMs = 0;
+bool dhtReadOnce = false;
+
+static inline int IRAM_ATTR dhtLevel() {
+  return PIN_DHT < 32 ? (GPIO.in >> (PIN_DHT & 31)) & 1 : (GPIO.in1.val >> (PIN_DHT & 31)) & 1;
+}
+
+// Waits while the line is at `level`; returns the time in CPU cycles, or -1 after `limit` cycles.
+static int32_t IRAM_ATTR dhtWhile(int level, uint32_t limit) {
+  uint32_t start = cpu_hal_get_cycle_count();
+  while (dhtLevel() == level)
+    if (cpu_hal_get_cycle_count() - start > limit) return -1;
+  return cpu_hal_get_cycle_count() - start;
+}
+
+// Timing-critical part (sensor answer + 40 bits, ~5 ms), from IRAM with interrupts off.
+static uint8_t IRAM_ATTR dhtReadBits(uint8_t *data, uint32_t cyclesPerUs) {
+  uint8_t res = DHT_OK;
+  portDISABLE_INTERRUPTS();
+  // the sensor answers 20-200 us after the start signal with 80 us low + 80 us high
+  if (dhtWhile(HIGH, 300 * cyclesPerUs) < 0) res = DHT_NO_ACK;
+  else if (dhtWhile(LOW, 200 * cyclesPerUs) < 0 || dhtWhile(HIGH, 200 * cyclesPerUs) < 0) res = DHT_ACK_BROKEN;
+  else {
+    for (int i = 0; i < 40; i++) {   // each bit: 50 us low, then 26-28 us high (0) or 70 us high (1)
+      int32_t lo = dhtWhile(LOW, 200 * cyclesPerUs);
+      int32_t hi = lo < 0 ? -1 : dhtWhile(HIGH, 200 * cyclesPerUs);
+      if (hi < 0) { res = DHT_BIT_TIMEOUT; break; }
+      data[i / 8] = (data[i / 8] << 1) | (hi > lo ? 1 : 0);
+    }
+  }
+  portENABLE_INTERRUPTS();
+  return res;
+}
+
+uint8_t dhtRead(float &t, float &h) {
+  t = h = NAN;
+  pinMode(PIN_DHT, INPUT_PULLUP);    // release the line, the pull-up must lift it
+  delay(1);
+  if (digitalRead(PIN_DHT) == LOW) return DHT_BUS_LOW;
+  pinMode(PIN_DHT, OUTPUT);          // start signal: >= 1 ms low
+  digitalWrite(PIN_DHT, LOW);
+  delayMicroseconds(1100);
+  uint8_t data[5] = {0, 0, 0, 0, 0};
+  pinMode(PIN_DHT, INPUT_PULLUP);
+  delayMicroseconds(10);
+  uint8_t res = dhtReadBits(data, getCpuFrequencyMhz());
+  if (res != DHT_OK) return res;
+  if (data[4] != (uint8_t)(data[0] + data[1] + data[2] + data[3])) return DHT_CHECKSUM;
+  h = (((uint16_t)data[0] << 8) | data[1]) * 0.1f;
+  t = (((uint16_t)(data[2] & 0x7F) << 8) | data[3]) * 0.1f;
+  if (data[2] & 0x80) t = -t;
+  return DHT_OK;
+}
+
+// After ~30 s without a good reading the sensor is left alone for 20 s (line released, no
+// start signals), like during a reboot, which is what brought it back so far.
+uint32_t dhtRestUntil = 0, dhtRests = 0;
+
 void sampleSensors() {
-  float t = dht.readTemperature();
-  float h = dht.readHumidity();
+  bool resting = (int32_t)(millis() - dhtRestUntil) < 0;
+  if (!resting && (!dhtReadOnce || millis() - dhtReadMs >= 2000)) {   // DHT22: at most one read per 2 s
+    dhtReadOnce = true;
+    dhtReadMs = millis();
+    uint8_t r = dhtRead(dhtT, dhtH);
+    dhtResultCount[r]++;
+    if (r != DHT_OK) { dhtLastFail = r; dhtLastFailMs = millis(); }
+  }
+  float t = dhtT, h = dhtH;
   bool plausible = !isnan(t) && !isnan(h) && t > -20 && t < 70 && h > 0 && h <= 100;   // 0/0 is a typical DHT glitch
   if (plausible) {
     bool tOk = tempFilter.accept(t, 3.0f);   // °C per second
@@ -505,7 +584,11 @@ void sampleSensors() {
     }
   } else {
     dhtErrors++;
-    if (++dhtFailStreak % 30 == 0) dht.begin();   // re-init the bus after 30 failures in a row
+    if (++dhtFailStreak % 30 == 0) {   // 30 s without a good reading: let the sensor rest
+      pinMode(PIN_DHT, INPUT_PULLUP);
+      dhtRestUntil = millis() + 20000;
+      dhtRests++;
+    }
   }
   if (millis() - dhtLastOkMs > DHT_HOLD_MS) {      // sensor gone: stop showing stale values
     tempRing = Ring(); humRing = Ring();
@@ -882,6 +965,13 @@ void handleData() {
   d["telegram"] = tgEnabled();
   d["dhtOk"] = !isnan(avgTemp);
   d["dhtErrors"] = dhtErrors;
+  JsonObject dd = d["dht"].to<JsonObject>();   // DHT22 diagnostics: reads per result, last failure
+  for (int i = 0; i < DHT_RESULTS; i++) dd[DHT_RESULT_TEXT[i]] = dhtResultCount[i];
+  dd["lastFail"] = dhtLastFail == DHT_OK ? "-" : DHT_RESULT_TEXT[dhtLastFail];
+  dd["lastFailAgo"] = dhtLastFailMs ? (millis() - dhtLastFailMs) / 1000 : 0;
+  dd["okAgo"] = (millis() - dhtLastOkMs) / 1000;
+  dd["streak"] = dhtFailStreak;
+  dd["rests"] = dhtRests;
   d["warmingUp"] = samples < AVG_N;
   d["resetReason"] = resetReasonText();
   d["lastStage"] = lastStage;
