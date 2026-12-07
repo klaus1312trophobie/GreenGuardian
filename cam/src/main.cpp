@@ -1,6 +1,6 @@
 // =============================================================================
 //  Green Guardian – tent camera + hub (AI-Thinker ESP32-CAM, OV2640, external antenna)
-//  Runs WiFi, the web dashboard, 24 h history, alerts and the Telegram bot.
+//  Runs WiFi, the web dashboard, 48 h history, alerts and the Telegram bot.
 //  The sensor ESP32 (src/) sends its readings every 2 s via ESP-NOW (gg_now.h).
 //  Full-resolution stills on demand, daily Telegram photo (also stored on the SD
 //  card). WiFi / Telegram / OTA settings come from ../include/config.h.
@@ -1247,7 +1247,8 @@ const char *vpdStage(float v) {
   return "too high - plants stressed";
 }
 
-constexpr int HIST_N = 288;
+constexpr int HIST_HOURS = 48;
+constexpr int HIST_N = HIST_HOURS * 12;      // one point every 5 minutes
 constexpr uint32_t HIST_INTERVAL_MS = 5UL * 60UL * 1000UL;
 constexpr int16_t NO_VAL = INT16_MIN;
 
@@ -1337,7 +1338,7 @@ void recordHistory() {
   if (histCount < HIST_N) histCount++;
 }
 
-// 24 h history survives restarts / power cuts: saved to the flash file system every 15 min
+// 48 h history survives restarts / power cuts: saved to the flash file system after every point
 // (and before planned restarts), written to a temp file first so a power cut can't corrupt it.
 constexpr uint32_t HIST_MAGIC = 0x47474831;   // "GGH1"
 bool fsOk = false;
@@ -1354,21 +1355,32 @@ void saveHistory() {
 }
 
 void loadHistory() {
+  histHead = histCount = 0;
   if (!fsOk) return;
   const char *path = LittleFS.exists("/hist.bin") ? "/hist.bin" : "/hist.tmp";
   File f = LittleFS.open(path, "r");
   if (!f) return;
   uint32_t hdr[3];
-  if (f.size() == sizeof(hdr) + sizeof(hist) && f.read((uint8_t *)hdr, sizeof(hdr)) == sizeof(hdr) &&
-      hdr[0] == HIST_MAGIC && hdr[1] < (uint32_t)HIST_N && hdr[2] <= (uint32_t)HIST_N &&
-      f.read((uint8_t *)hist, sizeof(hist)) == sizeof(hist)) {
-    histHead = hdr[1];
-    histCount = hdr[2];
-    Serial.printf("History restored: %d points\n", histCount);
-  } else {
-    histHead = histCount = 0;
+  size_t n = f.size() >= sizeof(hdr) ? (f.size() - sizeof(hdr)) / sizeof(HistPoint) : 0;   // ring size in the file
+  bool ok = (n == HIST_N || n == 288) && f.size() == sizeof(hdr) + n * sizeof(HistPoint) &&   // 288 = older 24 h file
+            f.read((uint8_t *)hdr, sizeof(hdr)) == sizeof(hdr) && hdr[0] == HIST_MAGIC && hdr[1] < n && hdr[2] <= n;
+  if (ok && n == HIST_N) {
+    ok = f.read((uint8_t *)hist, sizeof(hist)) == sizeof(hist);
+    if (ok) { histHead = hdr[1]; histCount = hdr[2]; }
+  } else if (ok) {                     // smaller ring: copy the points in order
+    HistPoint *old = (HistPoint *)malloc(n * sizeof(HistPoint));
+    ok = old && f.read((uint8_t *)old, n * sizeof(HistPoint)) == n * sizeof(HistPoint);
+    if (ok) {
+      int start = (hdr[1] - hdr[2] + n) % n;
+      for (uint32_t i = 0; i < hdr[2]; i++) hist[i] = old[(start + i) % n];
+      histCount = hdr[2];
+      histHead = histCount % HIST_N;
+    }
+    free(old);
   }
   f.close();
+  if (!ok) histHead = histCount = 0;
+  Serial.printf("History restored: %d points\n", histCount);
 }
 
 void checkWatering() {
@@ -1453,19 +1465,24 @@ bool sendBounded(const char *buf, size_t len, uint32_t timeoutMs) {
   return true;
 }
 
+// GET /history?hours=N (1..48). Without it the last 24 h, as older clients (desktop widget) expect.
 void handleHistory() {
-  // built in RAM (~8 KB) and sent in one go with a time limit, see sendBounded()
+  int hours = server.hasArg("hours") ? constrain((int)server.arg("hours").toInt(), 1, HIST_HOURS) : 24;
+  int count = min(histCount, hours * 12 + 1);
+  uint32_t from = timeValid() ? (uint32_t)time(nullptr) - hours * 3600UL : 0;
+  // built in RAM (up to ~16 KB, PSRAM) and sent in one go with a time limit, see sendBounded()
   String out;
-  out.reserve(histCount * 28 + 8);
+  out.reserve(count * 28 + 8);
   out = "[";
-  int start = (histHead - histCount + HIST_N) % HIST_N;
+  int start = (histHead - count + HIST_N) % HIST_N;
   // points recorded before NTP sync have t = 0; once the history has real timestamps they
   // would break the chart's time axis, so leave them out
   bool newestTimed = histCount && hist[(histHead - 1 + HIST_N) % HIST_N].t > 0;
   bool first = true;
-  for (int i = 0; i < histCount; i++) {
+  for (int i = 0; i < count; i++) {
     const HistPoint &p = hist[(start + i) % HIST_N];
     if (newestTimed && p.t == 0) continue;
+    if (from && p.t && p.t < from) continue;
     out += first ? "[" : ",[";
     first = false;
     out += String(p.t) + ",";
@@ -1746,7 +1763,7 @@ td:last-child{color:#8fae94}input{width:60px;background:#0b140d;color:#e6f2e7;bo
 <button onclick="if(confirm('Back to the sensor defaults? The camera restarts.'))fetch('/api/tune?reset=1').then(()=>setTimeout(()=>location.reload(),8000))">Reset</button>
 <p><a href="/sd">Photos on the SD card</a> &middot; <a href="/status">Status</a></p>
 <script>
-const F=[['quality','0 to 63','JPEG compression, lower = better; best value allowed, the camera goes one step coarser by itself while a picture is too big for its buffer'],
+const F=[['quality','0 to 63','JPEG compression, lower = better (file must stay below ~384 kB)'],
 ['sharpness','-1 to 7','-1 = sensor default, 0-6 = manual (higher = sharper), 7 = automatic'],
 ['gainceiling','0 to 6','max. gain 2x..128x, low = less noise but needs light'],
 ['ae_level','-2 to 2','exposure: darker .. brighter'],
@@ -1756,7 +1773,7 @@ const $=id=>document.getElementById(id);
 $('t').innerHTML=F.map(f=>`<tr><td>${f[0]}</td><td><input type="number" id="f_${f[0]}"></td><td>${f[1]}${f[2]?' &middot; '+f[2]:''}</td></tr>`).join('');
 function fill(t){for(const f of F)$('f_'+f[0]).value=t[f[0]];}
 function info(){fetch('/status').then(r=>r.json()).then(s=>{fill(s.tune);
- $('info').textContent=s.shot.width+'x'+s.shot.height+' \u00b7 '+Math.round(s.shot.bytes/1024)+' kB ('+s.lastFramePct+' % of buffer) \u00b7 JPEG quality '+s.jpegQuality+' \u00b7 '+s.sensor;});}
+ $('info').textContent=s.shot.width+'x'+s.shot.height+' \u00b7 '+Math.round(s.shot.bytes/1024)+' kB \u00b7 JPEG quality '+s.jpegQuality+' \u00b7 '+s.sensor;});}
 function shot(fresh){$('info').textContent='taking picture...';const i=$('i');i.onload=info;i.onerror=()=>$('info').textContent='no picture';
  i.src='/snapshot.jpg?'+(fresh?'fresh=1&':'')+'t='+Date.now();}
 function apply(){fetch('/api/tune?'+F.map(f=>f[0]+'='+encodeURIComponent($('f_'+f[0]).value)).join('&')).then(r=>r.json()).then(()=>shot(1));}
@@ -1880,7 +1897,7 @@ void handleStatus() {
   tg["pollErrors"] = tgPollErrors;
   tg["pollLastOk"] = (uint32_t)tgPollLastOk;
   tg["pollOpen"] = (bool)tgPollOpen;
-  tg["taskBeatAgoMs"] = millis() - tgTaskBeat;
+  tg["taskBeatAgoMs"] = max<int32_t>(0, (int32_t)(millis() - tgTaskBeat));
   tg["taskStackFree"] = tgTask ? uxTaskGetStackHighWaterMark(tgTask) : 0;
   String out;
   serializeJsonPretty(doc, out);
@@ -2145,7 +2162,8 @@ void loop() {
     // a new firmware confirms itself once WiFi works; otherwise the bootloader goes back
     if (ggOtaCheck(WiFi.status() == WL_CONNECTED && now > 30000)) logEvent("New firmware confirmed");
     // the Telegram task registers with the watchdog; this is a second line of defence
-    if (tgTask && now - tgTaskBeat > 5UL * 60UL * 1000UL) ggRestart("Telegram task stuck");
+    // (signed: the task runs on the other core and may have stamped a time after `now`)
+    if (tgTask && (int32_t)(millis() - tgTaskBeat) > (int32_t)(5UL * 60UL * 1000UL)) ggRestart("Telegram task stuck");
   }
   // camera self-test: a picture at least every 30 min, so a hung camera is found (and
   // restarted) long before the daily photo

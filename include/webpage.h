@@ -47,8 +47,6 @@ button.alt{background:#24402a}button.warn{background:linear-gradient(135deg,#8a5
 input{background:#0b140d;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:8px;width:80px}
 label{display:flex;justify-content:space-between;align-items:center;margin:8px 0;color:var(--mut)}
 .kv{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px dashed var(--line);font-size:.9rem}
-.ev div{display:flex;gap:12px;padding:4px 0;border-bottom:1px dashed var(--line);font-size:.85rem}
-.ev span:first-child{color:var(--mut);white-space:nowrap;min-width:92px}
 .kv span:first-child{color:var(--mut)}
 .wide{grid-column:1/-1}
 canvas{width:100%;height:260px;display:block}
@@ -82,7 +80,7 @@ footer{text-align:center;color:var(--mut);font-size:.8rem;margin:22px 0 6px}
  <div class="card"><h2>🍃 VPD (Leaf)</h2><div class="gauge" id="g-vpd"></div></div>
 
  <div class="card wide">
-  <h2>📈 Last 24 hours</h2>
+  <h2>📈 Last 48 hours</h2>
   <div class="legend"><span><i style="background:var(--green)"></i>Soil %</span><span><i style="background:var(--gold)"></i>Temp °C</span><span><i style="background:var(--blue)"></i>Humidity %</span><span><i style="background:var(--red)"></i>Water threshold</span></div>
   <canvas id="chart"></canvas>
  </div>
@@ -146,28 +144,19 @@ footer{text-align:center;color:var(--mut);font-size:.8rem;margin:22px 0 6px}
   <div class="kv"><span>Uptime</span><span id="up">--</span></div>
   <div class="kv"><span>Camera free heap (min / largest block)</span><span id="heap">--</span></div>
   <div class="kv"><span>DHT22 read errors</span><span id="derr">--</span></div>
-  <div class="kv"><span>Camera firmware</span><span id="fw">--</span></div>
  </div>
 
  <div class="card">
   <h2>📡 Sensor ESP (ESP-NOW)</h2>
   <div class="kv"><span>Link</span><span id="sLink">--</span></div>
-  <div class="kv"><span>Sent / not acknowledged</span><span id="sTx">--</span></div>
-  <div class="kv"><span>Lost on the way to the camera</span><span id="sLost">--</span></div>
+  <div class="kv"><span>Packets delivered / lost</span><span id="sTx">--</span></div>
   <div class="kv"><span>Channel</span><span id="sCh">--</span></div>
   <div class="kv"><span>Uptime / last reset</span><span id="sUp">--</span></div>
   <div class="kv"><span>Free heap</span><span id="sHeap">--</span></div>
-  <div class="kv"><span>Channel searches / own WiFi</span><span id="sRe">--</span></div>
-  <div class="kv"><span>Firmware</span><span id="sFw">--</span></div>
   <div class="btns">
   <button class="alt" onclick="post('/api/sensor-ota?min=10','The sensor joins the WiFi for 10 minutes so it can be updated (greenguardian-sensor.local). Continue?')">⬆️ Sensor update mode</button>
   <button class="alt" onclick="post('/api/sensor-restart','Restart the sensor ESP?')">🔁 Restart sensor</button>
   </div>
- </div>
-
- <div class="card wide">
-  <h2>📋 Events</h2>
-  <div id="ev" class="ev">loading...</div>
  </div>
 </div>
 <footer>🌿 All values are 10-second averages &middot; Grow responsibly &middot; Green Guardian 🌿</footer>
@@ -221,11 +210,7 @@ function render(){
  $('tg').textContent=d.telegram?'✅ connected':'⚠️ not configured';
  $('dew').textContent=f(d.dewPoint)+' °C';$('hix').textContent=f(d.heatIndex)+' °C';$('vstage').textContent=short(d.vpdStage);
  $('rssi').textContent=d.rssi?d.rssi+' dBm':'--';$('ip').textContent=d.ip;$('up').textContent=upt(d.uptime);$('heap').textContent=Math.round(d.freeHeap/1024)+' kB ('+Math.round(d.minHeap/1024)+' / '+Math.round(d.maxAlloc/1024)+')';$('derr').textContent=d.dhtErrors;
- $('fw').textContent=(d.firmware||'--')+(d.firmwareState?' · '+d.firmwareState:'');
  const s=d.sensor||{};
- $('sLost').textContent=s.lost!=null?s.lost+' packets':'--';
- $('sRe').textContent=s.rescans!=null?s.rescans+' / '+s.fallbacks:'--';
- $('sFw').textContent=s.build?s.build+(s.probation?' · on probation':''):'--';
  $('sLink').textContent=s.online?'🟢 online'+(s.wifi?' · in WiFi'+(s.ip?' '+s.ip:''):''):(s.seenAgo>=0?'🔴 offline · last seen '+upt(s.seenAgo)+' ago':'🔴 never seen since camera start');
  $('sTx').textContent=s.txOk!=null?s.txOk+' / '+s.txFail+(s.txOk+s.txFail?' ('+(100*s.txFail/(s.txOk+s.txFail)).toFixed(1)+' % lost)':''):'--';
  $('sCh').textContent=s.channel!=null?s.channel+' (camera WiFi: '+d.channel+')':'--';
@@ -245,10 +230,7 @@ async function load(){
  try{const r=await fetch('/data');D=await r.json();render();$('conn').textContent='🟢 live';}
  catch(e){$('conn').textContent='🔴 offline';}
 }
-async function loadHist(){try{H=await (await fetch('/history')).json();chart();}catch(e){}}
-const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-async function loadEv(){try{const E=await (await fetch('/events')).json();
- $('ev').innerHTML=E.length?E.slice(0,15).map(e=>'<div><span>'+(e.t?new Date(e.t*1000).toLocaleString([],{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'+'+e.up+' s')+'</span><span>'+esc(e.text)+'</span></div>').join(''):'no events';}catch(e){}}
+async function loadHist(){try{H=await (await fetch('/history?hours=48')).json();chart();}catch(e){}}
 
 function chart(){
  const cv=$('chart'),dpr=devicePixelRatio||1,W=cv.clientWidth,Ht=cv.clientHeight;
@@ -259,7 +241,7 @@ function chart(){
  if(H.length<2){g.fillText('Collecting data... (one point every 5 minutes)',pl+10,pt+h/2);return;}
  const t0=H[0][0],t1=H[H.length-1][0],useT=t0>0&&t1>t0;
  const X=(p,i)=>pl+(useT?(p[0]-t0)/(t1-t0):i/(H.length-1))*w,Y=v=>pt+h-h*Math.max(0,Math.min(100,v))/100;
- if(useT){g.fillStyle='#8fae94';for(let k=0;k<=4;k++){const t=t0+(t1-t0)*k/4,x=pl+w*k/4;const s=new Date(t*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});g.fillText(s,Math.min(x-14,W-40),Ht-6);}}
+ if(useT){g.fillStyle='#8fae94';for(let k=0;k<=4;k++){const t=t0+(t1-t0)*k/4,x=pl+w*k/4;const s=new Date(t*1000).toLocaleString([],t1-t0>86400?{weekday:'short',hour:'2-digit',minute:'2-digit'}:{hour:'2-digit',minute:'2-digit'});const tw=g.measureText(s).width;g.fillText(s,Math.max(pl,Math.min(x-tw/2,W-tw-2)),Ht-6);}}
  if(D){g.strokeStyle='#ff6b5b';g.setLineDash([5,5]);g.beginPath();g.moveTo(pl,Y(D.threshold));g.lineTo(pl+w,Y(D.threshold));g.stroke();g.setLineDash([]);}
  [[1,'#5fd068'],[2,'#f5c542'],[3,'#58b8ff']].forEach(([k,c])=>{
   g.strokeStyle=c;g.lineWidth=2.2;g.beginPath();let on=false;
@@ -300,7 +282,7 @@ async function post(url,confirmMsg){
 }
 function saveSettings(){post(`/api/settings?threshold=${$('thr').value}&reportHour=${$('rep').value}`);}
 
-load();loadHist();loadEv();setInterval(load,2000);setInterval(loadHist,60000);setInterval(loadEv,20000);addEventListener('resize',chart);
+load();loadHist();setInterval(load,2000);setInterval(loadHist,60000);addEventListener('resize',chart);
 </script>
 </body>
 </html>)rawliteral";
