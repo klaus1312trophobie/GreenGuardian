@@ -17,6 +17,8 @@
 #include <FS.h>
 #include <SD_MMC.h>
 #include <esp_camera.h>
+#include <esp_heap_caps.h>
+#include <mbedtls/platform.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_core_dump.h>
@@ -74,7 +76,13 @@ struct Shot {
 bool camOk = false;
 const char *sensorName = "none";
 uint32_t captureFails = 0;
-int jpegQ = CAM_JPEG_QUALITY;   // current JPEG quality number (raised automatically if a frame does not fit)
+int jpegQ = CAM_JPEG_QUALITY;   // JPEG quality number in use (see capture())
+// The driver keeps one JPEG frame in a buffer of width * height / 5 bytes (384,000 at 1600x1200)
+// and needs one 16 KB DMA chunk of room at the end. A bigger frame is dropped, so the quality
+// number adapts: tune.quality is the best one allowed, one step coarser while frames are too big.
+constexpr size_t JPEG_FB_LIMIT = 1600UL * 1200UL / 5 - 16384;
+uint32_t qualitySteps = 0;      // how often a frame was too big for the buffer (diagnostics)
+int lastFbPct = 0;              // size of the last frame in % of JPEG_FB_LIMIT
 
 // Picture tuning: sensor settings that can be changed while the camera runs
 // (/api/tune or the camera's own web page). Stored in flash, survive restarts and updates.
@@ -248,6 +256,12 @@ void applyTune() {
   settleFrames = 8;
 }
 
+void setJpegQ(int q) {
+  jpegQ = constrain(q, 0, 63);
+  sensor_t *s = esp_camera_sensor_get();
+  if (s) s->set_quality(s, jpegQ);
+}
+
 // Takes a fresh full-resolution picture into `shot`.
 bool capture() {
   if (!camOk) return false;
@@ -268,14 +282,20 @@ bool capture() {
     ok = fb && fb->format == PIXFORMAT_JPEG && fb->len > 1024 && fb->buf[0] == 0xFF && fb->buf[1] == 0xD8;
     if (ok || attempt == 2) break;
     // No frame: a very detailed picture can be too big for the driver's buffer at this quality.
-    // Compress a little more and try again; the new setting is kept until the next restart.
+    // Compress one step more and try again.
     if (fb) { esp_camera_fb_return(fb); fb = nullptr; }
-    if (jpegQ < 16) {
-      jpegQ += 2;
-      sensor_t *s = esp_camera_sensor_get();
-      s->set_quality(s, jpegQ);
+    if (jpegQ < 20) {
+      setJpegQ(jpegQ + 1);
+      qualitySteps++;
       Serial.printf("No frame - JPEG quality number raised to %d\n", jpegQ);
     }
+  }
+  if (ok) {
+    // for the next picture: one step coarser when this one nearly filled the buffer, one step
+    // back towards the best quality when there is room again (hysteresis 75..92 %)
+    lastFbPct = fb->len * 100 / JPEG_FB_LIMIT;
+    if (lastFbPct > 92 && jpegQ < 20) { setJpegQ(jpegQ + 1); qualitySteps++; }
+    else if (lastFbPct < 75 && jpegQ > tune.quality) setJpegQ(jpegQ - 1);
   }
   if (ok && fb->len > shot.cap) {
     free(shot.buf);
@@ -310,12 +330,16 @@ bool shotFresh() { return shot.len && millis() - shot.ms < CAM_SNAPSHOT_MAX_AGE_
 // ----------------------------------------------------------------------------
 bool mountSd() {
   if (sdOk) return true;
-  // format_if_mount_failed = true: a card that cannot be read (unformatted, exFAT, ...) is
-  // formatted to FAT. A card that mounts fine keeps its files.
+  // A card that cannot be read (unformatted, exFAT, ...) is formatted to FAT, but only until a
+  // card has worked once: after that a failed mount is far more likely a loose contact, and
+  // formatting would wipe the photos. (A new card: format it as FAT32 on the PC.)
+  prefs.begin("ggcam", true);
+  bool used = prefs.getBool("sdUsed", false);
+  prefs.end();
   // formatting a big card can take minutes -> watchdog off meanwhile
   bool wasOn = wdtOn;
   wdtPause();
-  bool mounted = SD_MMC.begin("/sdcard", true, true);
+  bool mounted = SD_MMC.begin("/sdcard", true, !used);
   if (wasOn) wdtResume();
   if (!mounted) {
     SD_MMC.end();
@@ -327,6 +351,11 @@ bool mountSd() {
   }
   if (!SD_MMC.exists(CAM_SD_DIR)) SD_MMC.mkdir(CAM_SD_DIR);
   sdOk = true;
+  if (!used) {
+    prefs.begin("ggcam", false);
+    prefs.putBool("sdUsed", true);
+    prefs.end();
+  }
   Serial.printf("SD card mounted: %llu MB, %llu MB used\n",
                 SD_MMC.totalBytes() / (1024 * 1024), SD_MMC.usedBytes() / (1024 * 1024));
   return true;
@@ -479,8 +508,7 @@ uint8_t rxMac[6];
 volatile uint32_t rxCount = 0;
 TaskHandle_t linkTask = nullptr;
 
-struct PendingCmd { uint8_t id, cmd; int16_t arg; uint32_t ms; } pend = {};
-uint8_t cmdSeq = 0;
+struct PendingCmd { uint32_t id; uint8_t cmd; int16_t arg; uint32_t ms; } pend = {};
 
 GgState sen = {};                // copy used by loop()
 uint32_t senCount = 0;           // rxCount of that copy
@@ -529,7 +557,7 @@ void linkTaskFn(void *) {
 void setupNow() {
   if (esp_now_init() != ESP_OK) { Serial.println("ESP-NOW init failed"); return; }
   esp_now_register_recv_cb(onNowRecv);
-  xTaskCreatePinnedToCore(linkTaskFn, "gglink", 3072, nullptr, 2, &linkTask, 0);
+  xTaskCreatePinnedToCore(linkTaskFn, "gglink", 4096, nullptr, 2, &linkTask, 0);
 }
 
 // Sends a command to the sensor and waits for its answer. false = no answer.
@@ -628,12 +656,13 @@ void handleSensor() {
 
 bool sensorCommand(uint8_t cmd, int16_t arg, uint8_t &result, int16_t &value, uint32_t timeoutMs) {
   if (!sensorOnline()) return false;
+  // random id: a counter would start again at 1 after a camera restart, and the sensor
+  // (which remembers the last id it ran) would skip that command and repeat an old answer
+  uint32_t id = esp_random() | 1;
   portENTER_CRITICAL(&linkMux);
-  cmdSeq = cmdSeq >= 250 ? 1 : cmdSeq + 1;
-  pend = {cmdSeq, cmd, arg, millis()};
-  uint8_t id = cmdSeq;
+  pend = {id, cmd, arg, millis()};
   portEXIT_CRITICAL(&linkMux);
-  // the sensor sends a state packet every 2 s, the answer carries the command; it replies at once
+  if (linkTask) xTaskNotifyGive(linkTask);   // send it now, not only with the next answer
   uint32_t t0 = millis();
   bool ok = false;
   while (millis() - t0 < timeoutMs) {
@@ -806,49 +835,159 @@ void markWatered(bool notify) {
   if (notify) tgSend("🚿 Watering detected – soil now at <b>" + String(soilPct) + " %</b>. Thanks for taking care of the girls! 💚");
 }
 
-void pollTelegram() {
-  if (!tgEnabled() || WiFi.status() != WL_CONNECTED || tgBackingOff()) return;
-  feedWdt();
-  // getUpdates() returns 0 on errors too, so connect here first to know if Telegram is
-  // reachable at all (the library reuses an open connection).
-  bool reachable = tgClient.connected() || tgClient.connect("api.telegram.org", 443);
-  tgResult(reachable);
-  if (!reachable) { tgClient.stop(); feedWdt(); return; }
-  int n = bot.getUpdates(bot.last_message_received + 1);
-  for (int round = 0; n; round++) {
-    feedWdt();
-    for (int i = 0; i < n; i++) {
-      telegramMessage &m = bot.messages[i];
-      if (m.chat_id != TELEGRAM_CHAT_ID) {
-        tgSendTo(m.chat_id, "🚫 This is a private grow. Your chat ID is: " + m.chat_id, "");
-        continue;
-      }
-      String cmd = m.text;
-      cmd.trim();
-      if (cmd.startsWith("/status")) {
-        tgSend(statusReport("Grow Status"));
-      } else if (cmd.startsWith("/watered")) {
-        markWatered(false);
-        tgSend("🚿 Watering logged. 💚");
-      } else if (cmd.startsWith("/photo")) {
-        // on success the camera sends the picture itself - no extra message needed
-        tgRequested = true;
-      } else {
-        String help = "🌿 <b>Green Guardian</b>\n\n"
-                      "/status – current values\n"
-                      "/watered – log a watering\n"
-                      "/photo – picture from the tent camera\n"
-                      "/help – this message\n\n"
-                      "Dashboard: http://" + WiFi.localIP().toString() + "  or  http://" HOSTNAME ".local";
-        tgSend(help);
-      }
-    }
-    // bounded: never get stuck in here. Only fetch more if they will be handled too,
-    // getUpdates() already marks them as read.
-    n = round < 4 ? bot.getUpdates(bot.last_message_received + 1) : 0;
+// ----------------------------------------------------------------------------
+//  Telegram commands: long polling on one TLS connection that stays open.
+//  The request waits up to TG_LONGPOLL_S on Telegram's side; loop() only looks for the answer
+//  every 50 ms, so nothing blocks while waiting and a command is answered right away.
+//  (Before: a new TLS connection every 8 s, ~10,000 handshakes a day.)
+// ----------------------------------------------------------------------------
+constexpr int TG_LONGPOLL_S = 25;
+WiFiClientSecure tgPoll;
+bool tgPollWaiting = false;          // request sent, answer not complete yet
+uint32_t tgPollSentMs = 0, tgPollNextMs = 0;
+String tgPollBuf;
+long long tgOffset = 0;              // next update_id; asking for it confirms all before
+uint32_t tgPollConnects = 0, tgPollAnswers = 0, tgPollErrors = 0;
+time_t tgPollLastOk = 0;
+
+void tgPollDrop(uint32_t retryMs) {
+  tgPoll.stop();
+  tgPollWaiting = false;
+  tgPollBuf = "";
+  tgPollNextMs = millis() + retryMs;
+}
+
+void tgCommand(const String &chat, String cmd) {
+  if (chat != TELEGRAM_CHAT_ID) {
+    tgSendTo(chat, "🚫 This is a private grow. Your chat ID is: " + chat, "");
+    return;
   }
-  tgClient.stop();   // frees ~40 KB of TLS buffers until the next poll
-  feedWdt();
+  cmd.trim();
+  if (cmd.startsWith("/status")) {
+    tgSend(statusReport("Grow Status"));
+  } else if (cmd.startsWith("/watered")) {
+    markWatered(false);
+    tgSend("🚿 Watering logged. 💚");
+  } else if (cmd.startsWith("/photo")) {
+    tgRequested = true;              // the camera sends the picture itself, no extra message
+  } else {
+    tgSend(String("🌿 <b>Green Guardian</b>\n\n"
+                  "/status – current values\n"
+                  "/watered – log a watering\n"
+                  "/photo – picture from the tent camera\n"
+                  "/help – this message\n\n"
+                  "Dashboard: http://") + WiFi.localIP().toString() + "  or  http://" HOSTNAME ".local");
+  }
+}
+
+// Complete HTTP answer in tgPollBuf? Then its status and body. (Content-Length or chunked.)
+bool tgPollBody(int &status, String &body, bool &close) {
+  int he = tgPollBuf.indexOf("\r\n\r\n");
+  if (he < 0) return false;
+  String head = tgPollBuf.substring(0, he);
+  head.toLowerCase();
+  status = head.length() > 12 ? head.substring(9, 12).toInt() : 0;
+  close = head.indexOf("connection: close") >= 0;
+  size_t start = he + 4;
+  int p = head.indexOf("content-length:");
+  if (p >= 0) {
+    size_t len = head.substring(p + 15).toInt();
+    if (tgPollBuf.length() < start + len) return false;
+    body = tgPollBuf.substring(start, start + len);
+    return true;
+  }
+  if (head.indexOf("transfer-encoding: chunked") < 0) return false;   // unusual: the timeout handles it
+  String out;
+  size_t pos = start;
+  for (;;) {
+    int eol = tgPollBuf.indexOf("\r\n", pos);
+    if (eol < 0) return false;
+    size_t n = strtoul(tgPollBuf.substring(pos, eol).c_str(), nullptr, 16);
+    if (n == 0) { body = out; return true; }
+    if (tgPollBuf.length() < eol + 2 + n + 2) return false;
+    out += tgPollBuf.substring(eol + 2, eol + 2 + n);
+    pos = eol + 2 + n + 2;
+  }
+}
+
+// getUpdates answer -> commands. false = not a valid answer.
+bool tgHandleUpdates(const String &body) {
+  JsonDocument doc;
+  if (deserializeJson(doc, body) || !(doc["ok"] | false)) return false;
+  for (JsonObject u : doc["result"].as<JsonArray>()) {
+    long long id = u["update_id"] | 0LL;
+    if (id >= tgOffset) tgOffset = id + 1;
+    JsonObject m = u["message"];
+    if (m.isNull()) continue;
+    char chat[24] = "";
+    serializeJson(m["chat"]["id"], chat, sizeof(chat));
+    tgCommand(chat, m["text"] | "");
+    feedWdt();
+  }
+  return true;
+}
+
+void tgPollStep() {
+  if (!tgEnabled()) return;
+  uint32_t now = millis();
+  if (WiFi.status() != WL_CONNECTED) {
+    if (tgPollWaiting || tgPoll.connected()) tgPollDrop(5000);
+    return;
+  }
+  if (!tgPollWaiting) {
+    if ((int32_t)(now - tgPollNextMs) < 0 || tgBackingOff()) return;
+    if (!tgPoll.connected()) {
+      feedWdt();
+      tgPollConnects++;
+      bool ok = tgPoll.connect("api.telegram.org", 443);
+      feedWdt();
+      tgResult(ok);
+      if (!ok) { tgPollErrors++; tgPollDrop(5000); return; }
+    }
+    char req[256];
+    int n = snprintf(req, sizeof(req),
+                     "GET /bot%s/getUpdates?offset=%lld&limit=5&timeout=%d HTTP/1.1\r\n"
+                     "Host: api.telegram.org\r\nConnection: keep-alive\r\n\r\n",
+                     TELEGRAM_BOT_TOKEN, tgOffset, TG_LONGPOLL_S);
+    if (n <= 0 || n >= (int)sizeof(req) || tgPoll.write((const uint8_t *)req, n) != (size_t)n) {
+      tgPollErrors++;
+      tgPollDrop(2000);
+      return;
+    }
+    tgPollWaiting = true;
+    tgPollSentMs = now;
+    tgPollBuf = "";
+    return;
+  }
+  // waiting: take what has arrived (does not block)
+  uint8_t buf[512];
+  for (int i = 0; i < 16 && tgPoll.available() > 0; i++) {
+    int r = tgPoll.read(buf, sizeof(buf));
+    if (r <= 0) break;
+    tgPollBuf.concat((const char *)buf, r);
+  }
+  int status = 0;
+  bool close = false;
+  String body;
+  if (tgPollBody(status, body, close)) {
+    tgPollWaiting = false;
+    tgPollBuf = "";
+    if (close) tgPoll.stop();
+    if (status == 200 && tgHandleUpdates(body)) {
+      tgPollAnswers++;
+      tgPollLastOk = timeValid() ? time(nullptr) : 0;
+      tgResult(true);
+      tgPollNextMs = millis();       // ask again right away (the next long poll)
+    } else {
+      tgPollErrors++;
+      // 409 = another program polls this bot, 429 = too many requests: wait longer
+      tgPollNextMs = millis() + (status == 409 || status == 429 ? 30000 : 5000);
+    }
+    return;
+  }
+  if (tgPollBuf.length() > 32768) { tgPollErrors++; tgPollDrop(5000); return; }
+  if (now - tgPollSentMs > (TG_LONGPOLL_S + 15) * 1000UL) { tgPollErrors++; tgPollDrop(1000); return; }
+  if (!tgPoll.connected()) tgPollDrop(1000);   // Telegram closed the connection: open a new one
 }
 
 void recordHistory() {
@@ -1248,7 +1387,7 @@ td:last-child{color:#8fae94}input{width:60px;background:#0b140d;color:#e6f2e7;bo
 <button onclick="if(confirm('Back to the sensor defaults? The camera restarts.'))fetch('/api/tune?reset=1').then(()=>setTimeout(()=>location.reload(),8000))">Reset</button>
 <p><a href="/sd">Photos on the SD card</a> &middot; <a href="/status">Status</a></p>
 <script>
-const F=[['quality','0 to 63','JPEG compression, lower = better (file must stay below ~384 kB)'],
+const F=[['quality','0 to 63','JPEG compression, lower = better; best value allowed, the camera goes one step coarser by itself while a picture is too big for its buffer'],
 ['sharpness','-1 to 7','-1 = sensor default, 0-6 = manual (higher = sharper), 7 = automatic'],
 ['gainceiling','0 to 6','max. gain 2x..128x, low = less noise but needs light'],
 ['ae_level','-2 to 2','exposure: darker .. brighter'],
@@ -1258,7 +1397,7 @@ const $=id=>document.getElementById(id);
 $('t').innerHTML=F.map(f=>`<tr><td>${f[0]}</td><td><input type="number" id="f_${f[0]}"></td><td>${f[1]}${f[2]?' &middot; '+f[2]:''}</td></tr>`).join('');
 function fill(t){for(const f of F)$('f_'+f[0]).value=t[f[0]];}
 function info(){fetch('/status').then(r=>r.json()).then(s=>{fill(s.tune);
- $('info').textContent=s.shot.width+'x'+s.shot.height+' \u00b7 '+Math.round(s.shot.bytes/1024)+' kB \u00b7 JPEG quality '+s.jpegQuality+' \u00b7 '+s.sensor;});}
+ $('info').textContent=s.shot.width+'x'+s.shot.height+' \u00b7 '+Math.round(s.shot.bytes/1024)+' kB ('+s.lastFramePct+' % of buffer) \u00b7 JPEG quality '+s.jpegQuality+' \u00b7 '+s.sensor;});}
 function shot(fresh){$('info').textContent='taking picture...';const i=$('i');i.onload=info;i.onerror=()=>$('info').textContent='no picture';
  i.src='/snapshot.jpg?'+(fresh?'fresh=1&':'')+'t='+Date.now();}
 function apply(){fetch('/api/tune?'+F.map(f=>f[0]+'='+encodeURIComponent($('f_'+f[0]).value)).join('&')).then(r=>r.json()).then(()=>shot(1));}
@@ -1325,7 +1464,10 @@ void handleSnapshot() {
   if (!shot.len) return sendJson(503, "{\"ok\":false,\"msg\":\"Camera not ready\"}");
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.sendHeader("Cache-Control", "no-store");
-  server.send_P(200, "image/jpeg", (PGM_P)shot.buf, shot.len);
+  // ~300 KB: with a time limit, a phone that stops reading mid-picture must not hold loop()
+  server.setContentLength(shot.len);
+  server.send(200, "image/jpeg", "");
+  sendBounded((const char *)shot.buf, shot.len, 20000);
 }
 
 void handleStatus() {
@@ -1341,7 +1483,10 @@ void handleStatus() {
   s["width"] = shot.w;
   s["height"] = shot.h;
   d["captureFails"] = captureFails;
-  d["jpegQuality"] = jpegQ;
+  d["jpegQuality"] = jpegQ;               // in use now
+  d["jpegQualityBest"] = tune.quality;    // best allowed (picture tuning)
+  d["lastFramePct"] = lastFbPct;          // last frame in % of the driver's buffer
+  d["qualitySteps"] = qualitySteps;       // frames that were too big since boot
   tuneJson(d["tune"].to<JsonObject>());
   d["photoHour"] = CAM_PHOTO_HOUR;
   d["telegram"] = tgEnabled();
@@ -1360,8 +1505,16 @@ void handleStatus() {
   d["rssi"] = WiFi.RSSI();
   d["ip"] = WiFi.localIP().toString();
   d["freeHeap"] = ESP.getFreeHeap();
+  d["minHeap"] = ESP.getMinFreeHeap();
+  d["maxAlloc"] = ESP.getMaxAllocHeap();
   d["freePsram"] = ESP.getFreePsram();
-  d["resetReason"] = resetReasonText();
+  d["resetReason"] = ggResetText(resetReasonText(), ggLastCause);
+  JsonObject tp = d["tgPoll"].to<JsonObject>();   // Telegram long polling
+  tp["connects"] = tgPollConnects;
+  tp["answers"] = tgPollAnswers;
+  tp["errors"] = tgPollErrors;
+  tp["lastOk"] = (uint32_t)tgPollLastOk;
+  tp["open"] = (bool)tgPoll.connected();
   String out;
   serializeJsonPretty(doc, out);
   sendJson(200, out);
@@ -1383,25 +1536,23 @@ bool safeName(const String &n) {
 void handleSdList() {
   if (!mountSd()) return server.send(200, "text/html", "<p>No SD card.</p>");
   File dir = SD_MMC.open(CAM_SD_DIR);
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "text/html", "");
-  server.sendContent("<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-                     "<body style='font-family:system-ui;background:#0b140d;color:#e6f2e7'><h3>Photos on the SD card</h3>");
-  String chunk;
+  String out = "<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+               "<body style='font-family:system-ui;background:#0b140d;color:#e6f2e7'><h3>Photos on the SD card</h3>";
   int count = 0;
   for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
     String n = f.name();
     n = n.substring(n.lastIndexOf('/') + 1);
     if (!f.isDirectory() && safeName(n)) {
-      chunk += "<a style='color:#5fd068' href='/sd/file?name=" + n + "'>" + n + "</a> (" + String(f.size() / 1024) + " kB)<br>";
+      out += "<a style='color:#5fd068' href='/sd/file?name=" + n + "'>" + n + "</a> (" + String(f.size() / 1024) + " kB)<br>";
       count++;
     }
     f.close();
-    if (chunk.length() > 1024) { server.sendContent(chunk); chunk = ""; }
+    feedWdt();
   }
-  chunk += "<p>" + String(count) + " photos</p>";
-  server.sendContent(chunk);
-  server.sendContent("");
+  out += "<p>" + String(count) + " photos</p>";
+  server.setContentLength(out.length());
+  server.send(200, "text/html", "");
+  sendBounded(out.c_str(), out.length(), 10000);
 }
 
 void handleSdFile() {
@@ -1409,7 +1560,15 @@ void handleSdFile() {
   if (!safeName(n) || !mountSd()) return server.send(404, "text/plain", "not found");
   File f = SD_MMC.open(String(CAM_SD_DIR) + "/" + n, FILE_READ);
   if (!f) return server.send(404, "text/plain", "not found");
-  server.streamFile(f, "image/jpeg");
+  server.setContentLength(f.size());
+  server.send(200, "image/jpeg", "");
+  static uint8_t buf[4096];
+  uint32_t t0 = millis();
+  for (int r; (r = f.read(buf, sizeof(buf))) > 0;) {   // at most 30 s for the whole file
+    feedWdt();
+    uint32_t used = millis() - t0;
+    if (used >= 30000 || !sendBounded((const char *)buf, r, 30000 - used)) break;
+  }
   f.close();
 }
 
@@ -1474,6 +1633,15 @@ void maintainWifi() {
 // ----------------------------------------------------------------------------
 //  Setup / loop
 // ----------------------------------------------------------------------------
+// mbedTLS allocator: blocks from 1 KB on (the 16 KB record buffers) in PSRAM, small ones stay
+// internal (faster). Same effect as IDF's CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC.
+static void *tlsCalloc(size_t n, size_t size) {
+  if (size && n > SIZE_MAX / size) return nullptr;
+  void *p = n * size >= 1024 ? heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : nullptr;
+  return p ? p : heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+static void tlsFree(void *p) { heap_caps_free(p); }
+
 void setup() {
   pinMode(PIN_FLASH_LED, OUTPUT);
   digitalWrite(PIN_FLASH_LED, LOW);
@@ -1484,6 +1652,9 @@ void setup() {
   delay(200);
   Serial.println("\n=== Green Guardian (tent camera + hub) ===");
   ggRestartCauseLoad();
+  // TLS buffers (~40 KB per connection) in PSRAM instead of the scarce internal RAM; must be set
+  // before the first TLS connection
+  if (psramFound()) mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree);
   Serial.printf("Reset reason: %s %s\n", resetReasonText(), ggLastCause);
 
   prefs.begin("ggcam", true);
@@ -1505,6 +1676,9 @@ void setup() {
   // defaults are 30 s connect + 120 s TLS handshake -> would trip the watchdog on a dead link
   tgClient.setTimeout(8);             // seconds (Core 2.x)
   tgClient.setHandshakeTimeout(12);   // seconds
+  tgPoll.setInsecure();
+  tgPoll.setTimeout(8);
+  tgPoll.setHandshakeTimeout(12);
 
   ArduinoOTA.setHostname(HOSTNAME);
   ArduinoOTA.setPassword(OTA_PASSWORD);
@@ -1520,8 +1694,8 @@ void setup() {
   wdtResume();
 }
 
-// Heap guard: Telegram TLS needs ~40 KB in one piece. If internal RAM fragments that far,
-// restart cleanly (settings and the photo counter live in flash, nothing is lost).
+// Heap guard: if internal RAM gets that low or fragmented, restart cleanly (settings, history
+// and the photo counter are in flash, nothing is lost).
 void checkHeap() {
   if (ESP.getFreeHeap() < 30000 || ESP.getMaxAllocHeap() < 16000) {
     Serial.printf("Low heap (free %u, block %u) - restarting\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
@@ -1548,7 +1722,7 @@ void loop() {
   }
   if (now - tDaily >= 30000) { tDaily = now; checkDailyPhoto(); checkDailyReport(); }
   if (now - tWater >= 30000) { tWater = now; checkWatering(); }
-  if (now - tTg >= 8000) { tTg = now; pollTelegram(); }
+  if (now - tTg >= 50) { tTg = now; tgPollStep(); }
   if (now - tHeap >= 60000) { tHeap = now; checkHeap(); }
   // one point every 5 min; the first one as soon as the sensor delivers averaged values
   if ((!histSeeded && sensorReady()) || (histSeeded && now - tHist >= HIST_INTERVAL_MS)) {

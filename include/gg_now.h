@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 #define GG_NOW_MAGIC     0x4E47   // "GN"
-#define GG_NOW_VERSION   1
+#define GG_NOW_VERSION   2   // 2: 32-bit command ids
 #define GG_STATE_PERIOD_MS 2000
 #define GG_SENSOR_OFFLINE_MS 15000  // camera: no state for this long = sensor offline
 #define GG_CAM_LOST_MS   20000      // sensor: no answer for this long = rescan the channel
@@ -84,7 +84,8 @@ struct GgState {
   uint32_t ip;               // sensor's IP while it is in WiFi, else 0
   uint8_t channel;
   // answer to the last command
-  uint8_t ackId, ackResult;
+  uint32_t ackId;
+  uint8_t ackResult;
   int16_t ackValue;
   // settings the sensor firmware kept before the camera took over (adopted once by the camera)
   int8_t legacyReportHour;   // -2 = none
@@ -97,7 +98,7 @@ struct GgCtrl {
   GgHeader h;
   uint32_t epoch;            // camera's clock, 0 = no NTP yet
   uint8_t camWifi;           // camera has WiFi
-  uint8_t cmdId;             // changes for every new command, 0 = none
+  uint32_t cmdId;            // random for every new command (stays unique across restarts), 0 = none
   uint8_t cmd;
   int16_t arg;
 };

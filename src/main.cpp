@@ -417,7 +417,8 @@ uint32_t seq = 0;
 uint8_t channel = 1;
 uint32_t lastScanMs = 0;
 
-uint8_t lastCmdId = 0, ackId = 0, ackResult = 0;
+uint32_t lastCmdId = 0, ackId = 0;
+uint8_t ackResult = 0;
 int16_t ackValue = 0;
 bool sendNow = false;               // answer a command right away
 uint32_t restartAt = 0;
