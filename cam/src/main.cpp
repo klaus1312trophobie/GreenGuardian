@@ -1111,7 +1111,7 @@ void handleData() {
   // sensor ESP32 (ESP-NOW)
   JsonObject s = d["sensor"].to<JsonObject>();
   s["online"] = sensorOnline();
-  s["seenAgo"] = senSeenMs ? (millis() - senSeenMs) / 1000 : -1;
+  s["seenAgo"] = senSeenMs ? (long)((millis() - senSeenMs) / 1000) : -1L;
   if (senSeenMs) {
     char mac[18];
     snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X", senMac[0], senMac[1], senMac[2], senMac[3], senMac[4], senMac[5]);
