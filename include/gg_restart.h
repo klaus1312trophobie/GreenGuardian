@@ -12,6 +12,7 @@ RTC_NOINIT_ATTR static uint32_t ggRcMagic;
 RTC_NOINIT_ATTR static char ggRcText[40];
 static char ggLastCause[40];        // cause of the restart that started this run ("" = none / unknown)
 constexpr uint32_t GG_RC_MAGIC = 0x52435331;
+static void (*ggBeforeRestart)() = nullptr;   // e.g. save history / event log first
 
 // call once at the start of setup()
 inline void ggRestartCauseLoad() {
@@ -32,6 +33,7 @@ inline void ggRestartNote(const char *why) {
 
 inline void ggRestart(const char *why) {
   ggRestartNote(why);
+  if (ggBeforeRestart) ggBeforeRestart();
   Serial.printf("Restarting: %s\n", why);
   delay(200);
   ESP.restart();

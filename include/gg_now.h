@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 #define GG_NOW_MAGIC     0x4E47   // "GN"
-#define GG_NOW_VERSION   2   // 2: 32-bit command ids
+#define GG_NOW_VERSION   3   // 2: 32-bit command ids, 3: counters + build id
 #define GG_STATE_PERIOD_MS 2000
 #define GG_SENSOR_OFFLINE_MS 15000  // camera: no state for this long = sensor offline
 #define GG_CAM_LOST_MS   20000      // sensor: no answer for this long = rescan the channel
@@ -49,6 +49,7 @@ enum GgResult : uint8_t {
 #define GG_F_WIFI         0x04   // sensor is in WiFi (OTA mode or fallback)
 #define GG_F_DAR_BOOT     0x08   // this boot was the DHT22 auto-restart
 #define GG_F_OLED_OK      0x10
+#define GG_F_OTA_PENDING  0x20   // new firmware still on probation (gg_ota.h)
 
 #pragma pack(push, 1)
 struct GgHeader {
@@ -92,6 +93,9 @@ struct GgState {
   uint32_t legacyWatered;
   int32_t legacyReportKey;
   char restartCause[24];     // why the firmware restarted itself (gg_restart.h), "" = unknown
+  uint16_t rescans;          // channel searches because the camera did not answer
+  uint16_t fallbacks;        // times the sensor joined WiFi by itself (camera silent 5 min)
+  uint32_t build;            // firmware build id (gg_build.h)
 };
 
 struct GgCtrl {

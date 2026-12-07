@@ -26,7 +26,9 @@
 #include <lwip/sockets.h>
 #include <errno.h>
 #include <LittleFS.h>
-#include <UniversalTelegramBot.h>
+#include <deque>
+#include <new>
+#include <stdarg.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <time.h>
@@ -35,6 +37,8 @@
 #include "cam_link.h"
 #include "gg_now.h"
 #include "gg_restart.h"
+#include "gg_ota.h"
+#include "gg_build.h"
 #include "webpage.h"
 
 // ----------------------------------------------------------------------------
@@ -107,7 +111,7 @@ int lastPhotoKey = 0;                // year*1000 + yday of the last daily photo
 int photoTryKey = 0, photoTries = 0; // retry limiter for the daily photo
 uint32_t photoTryMs = 0;
 time_t tgLastOk = 0;
-String tgLastResult = "nothing sent yet";
+char tgLastResult[80] = "nothing sent yet";   // photo result (guarded by tgMux)
 
 // ----------------------------------------------------------------------------
 //  Helpers
@@ -145,6 +149,112 @@ const char *resetReasonText() {
     case ESP_RST_EXT:       return "reset pin";
     default:                return "unknown";
   }
+}
+
+// ----------------------------------------------------------------------------
+//  Event log: the last EV_N notable events (restarts, outages, errors) for /events, the
+//  dashboard and the Telegram command /log. Kept in flash (/events.bin), so it survives
+//  restarts and power cuts. Thread-safe: the Telegram task logs too.
+// ----------------------------------------------------------------------------
+struct GgEvent { uint32_t t; uint32_t up; char text[56]; };
+constexpr int EV_N = 48;
+constexpr uint32_t EV_MAGIC = 0x47474532;    // "GGE2"
+GgEvent evRing[EV_N];
+int evHead = 0, evCount = 0;
+int evThisRun = 0;                // events logged since this start (their uptime belongs to it)
+volatile bool evDirty = false;
+GgEvent evCopy[EV_N];             // scratch copy for loop() (save, /events, /log)
+portMUX_TYPE evMux = portMUX_INITIALIZER_UNLOCKED;
+extern bool fsOk;
+
+void logEvent(const char *fmt, ...) {
+  GgEvent e;
+  e.t = timeValid() ? (uint32_t)time(nullptr) : 0;
+  e.up = millis() / 1000;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(e.text, sizeof(e.text), fmt, ap);
+  va_end(ap);
+  Serial.printf("[event] %s\n", e.text);
+  portENTER_CRITICAL(&evMux);
+  evRing[evHead] = e;
+  evHead = (evHead + 1) % EV_N;
+  if (evCount < EV_N) evCount++;
+  if (evThisRun < EV_N) evThisRun++;
+  evDirty = true;
+  portEXIT_CRITICAL(&evMux);
+}
+
+// Copy of the log, newest first. Returns the number of events.
+int eventsCopy(GgEvent *out, int max) {
+  portENTER_CRITICAL(&evMux);
+  int n = min(evCount, max);
+  for (int i = 0; i < n; i++) out[i] = evRing[(evHead - 1 - i + EV_N) % EV_N];
+  portEXIT_CRITICAL(&evMux);
+  return n;
+}
+
+// Events from before the clock was set get their real time once NTP has answered.
+void eventsFixTimes() {
+  uint32_t now = time(nullptr), up = millis() / 1000;
+  portENTER_CRITICAL(&evMux);
+  for (int i = 0; i < evThisRun && i < evCount; i++) {
+    GgEvent &e = evRing[(evHead - 1 - i + EV_N) % EV_N];
+    if (!e.t && e.up <= up) e.t = now - (up - e.up);
+  }
+  evDirty = true;
+  portEXIT_CRITICAL(&evMux);
+}
+
+void saveEvents() {
+  if (!fsOk) return;
+  uint32_t hdr[3];
+  portENTER_CRITICAL(&evMux);
+  memcpy(evCopy, evRing, sizeof(evCopy));
+  hdr[0] = EV_MAGIC;
+  hdr[1] = evHead;
+  hdr[2] = evCount;
+  evDirty = false;
+  portEXIT_CRITICAL(&evMux);
+  File f = LittleFS.open("/events.tmp", "w");
+  if (!f) return;
+  bool ok = f.write((const uint8_t *)hdr, sizeof(hdr)) == sizeof(hdr) &&
+            f.write((const uint8_t *)evCopy, sizeof(evCopy)) == sizeof(evCopy);
+  f.close();
+  if (ok) LittleFS.rename("/events.tmp", "/events.bin");   // replaces the old file atomically
+}
+
+void loadEvents() {
+  if (!fsOk) return;
+  File f = LittleFS.open(LittleFS.exists("/events.bin") ? "/events.bin" : "/events.tmp", "r");
+  if (!f) return;
+  uint32_t hdr[3];
+  if (f.size() == sizeof(hdr) + sizeof(evRing) && f.read((uint8_t *)hdr, sizeof(hdr)) == sizeof(hdr) &&
+      hdr[0] == EV_MAGIC && hdr[1] < (uint32_t)EV_N && hdr[2] <= (uint32_t)EV_N &&
+      f.read((uint8_t *)evRing, sizeof(evRing)) == sizeof(evRing)) {
+    evHead = hdr[1];
+    evCount = hdr[2];
+    for (auto &e : evRing) e.text[sizeof(e.text) - 1] = 0;
+  } else {
+    evHead = evCount = 0;
+  }
+  f.close();
+}
+
+// "08.12. 01:23 text" lines, newest first (Telegram /log, HTML-escaped)
+String eventsText(int max) {
+  GgEvent *copy = evCopy;
+  int n = eventsCopy(copy, min(max, EV_N));
+  String s;
+  for (int i = 0; i < n; i++) {
+    String line = copy[i].t ? timeStr(copy[i].t, "%d.%m. %H:%M") : String("+") + copy[i].up + " s";
+    String text = copy[i].text;
+    text.replace("&", "&amp;");
+    text.replace("<", "&lt;");
+    text.replace(">", "&gt;");
+    s += line + "  " + text + "\n";
+  }
+  return s;
 }
 
 // ----------------------------------------------------------------------------
@@ -310,15 +420,26 @@ bool capture() {
     shot.h = fb->height;
     shot.t = timeValid() ? time(nullptr) : 0;
     shot.ms = millis();
+    if (captureFails) logEvent("Camera delivers pictures again");
     captureFails = 0;
   }
   if (fb) esp_camera_fb_return(fb);
   if (!ok) {
     captureFails++;
     Serial.printf("Capture failed (%u in a row)\n", captureFails);
-    if (captureFails >= 5) {            // camera hangs -> only a restart brings it back
-      ggRestart("camera not responding");
+    if (captureFails == 1) logEvent("Camera: no picture");
+    if (captureFails == 3) {            // power the sensor down and start driver + sensor again
+      logEvent("Camera restarted (driver + sensor)");
+      esp_camera_deinit();
+      pinMode(PWDN_GPIO_NUM, OUTPUT);
+      digitalWrite(PWDN_GPIO_NUM, HIGH);
+      delay(200);
+      digitalWrite(PWDN_GPIO_NUM, LOW);
+      delay(50);
+      camOk = initCamera();
+      if (camOk) { loadTune(); applyTune(); }
     }
+    if (captureFails >= 5) ggRestart("camera not responding");   // only a full restart is left
   }
   return ok;
 }
@@ -343,6 +464,7 @@ bool mountSd() {
   if (wasOn) wdtResume();
   if (!mounted) {
     SD_MMC.end();
+    if (used) logEvent("SD card not readable");
     return false;
   }
   if (SD_MMC.cardType() == CARD_NONE) {
@@ -383,6 +505,7 @@ String saveShotToSd() {
     if (f) SD_MMC.remove(path);
     SD_MMC.end();
     sdOk = false;
+    logEvent("SD write failed (card full or removed?)");
     return "";
   }
   sdSaved++;
@@ -392,86 +515,448 @@ String saveShotToSd() {
 }
 
 // ----------------------------------------------------------------------------
-//  Telegram (send only)
+//  Telegram worker. A task of its own does all internet traffic, so loop() (dashboard,
+//  sensor, history, alerts) never waits for Telegram, not even during an internet outage.
+//   - Outbox: messages and photos are sent in order. One that certainly did not arrive (no
+//     connection, upload broke off, Telegram busy) stays first in line and is tried again until
+//     it is through (at most TG_MAX_AGE_MS). One that was uploaded but not confirmed is not
+//     repeated: it nearly always arrived, and a repeat would show up twice.
+//   - Commands: long polling on one TLS connection that stays open; what arrives goes to
+//     loop() through a queue (loop() owns all grow state).
 // ----------------------------------------------------------------------------
-// Uploads `shot`.  1 = Telegram confirmed, 0 = certainly not delivered,
-// -1 = fully uploaded but no answer (usually delivered -> do not send again).
-int tgSendShot(const String &caption) {
-  if (!tgEnabled()) { tgLastResult = "Telegram is not configured (config.h)"; return 0; }
-  if (WiFi.status() != WL_CONNECTED) { tgLastResult = "no WiFi"; return 0; }
+constexpr uint32_t TG_MAX_AGE_MS = 12UL * 3600UL * 1000UL;
+constexpr size_t TG_BOX_MAX = 40, TG_BOX_MAX_PHOTOS = 2;
 
-  WiFiClientSecure client;
-  client.setInsecure();
-  client.setTimeout(8);              // seconds (Core 2.x); read/write timeouts
-  client.setHandshakeTimeout(12);    // default is 120 s -> would hang on a dead internet link
-  feedWdt();
-  if (!client.connect("api.telegram.org", 443, 10000)) {
-    tgLastResult = "connection to Telegram failed";
-    return 0;
+struct TgJob {
+  bool photo = false;
+  String chat, text, parseMode;   // photo: text = caption
+  uint8_t *jpg = nullptr;         // photo: own copy (PSRAM)
+  size_t len = 0;
+  uint32_t createdMs = 0;
+  time_t createdT = 0;
+  uint32_t testId = 0;            // != 0: the dashboard's test button waits for the result
+  ~TgJob() { free(jpg); }
+};
+struct TgIn { String chat, text; };
+
+QueueHandle_t tgOutQ = nullptr, tgInQ = nullptr;
+TaskHandle_t tgTask = nullptr;
+portMUX_TYPE tgMux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t tgTaskBeat = 0;     // millis() of the task's last round (loop() watches it)
+volatile uint32_t tgPending = 0;      // jobs in the outbox
+volatile uint32_t tgSentCount = 0, tgDroppedCount = 0;
+volatile bool tgReachable = true;
+volatile uint32_t tgTestDone = 0;     // testId of the last finished test message
+volatile int tgTestResult = 0;
+char tgTestInfo[80] = "";
+
+// photo result for the camera card and /status (written by the task, read by loop())
+void tgSetLast(bool ok, const char *text) {
+  time_t now = timeValid() ? time(nullptr) : 0;
+  portENTER_CRITICAL(&tgMux);
+  if (ok) tgLastOk = now;
+  strlcpy(tgLastResult, text, sizeof(tgLastResult));
+  portEXIT_CRITICAL(&tgMux);
+}
+
+String tgLastResultText() {
+  char b[sizeof(tgLastResult)];
+  portENTER_CRITICAL(&tgMux);
+  memcpy(b, tgLastResult, sizeof(b));
+  portEXIT_CRITICAL(&tgMux);
+  return b;
+}
+
+// ---- network state (task only) ----
+uint8_t tgFailures = 0;
+uint32_t tgRetryAt = 0;
+bool tgBackingOff() { return tgFailures && (int32_t)(millis() - tgRetryAt) < 0; }
+void tgResult(bool ok) {
+  if (ok) {
+    if (!tgReachable) logEvent("Telegram reachable again");
+    tgReachable = true;
+    tgFailures = 0;
+    return;
   }
+  if (tgFailures < 10) tgFailures++;
+  if (tgReachable && tgFailures >= 2) { tgReachable = false; logEvent("Telegram not reachable"); }
+  tgRetryAt = millis() + min<uint32_t>(5000UL << min<uint8_t>(tgFailures, 5), 120000UL);   // 10 s .. 2 min
+}
 
-  const bool asFile = CAM_TELEGRAM_AS_FILE;
-  const char *boundary = "GreenGuardianCamBoundary";
-  String head;
-  head += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n" + TELEGRAM_CHAT_ID + "\r\n";
-  head += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n" + caption + "\r\n";
-  head += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"" + (asFile ? "document" : "photo") +
-          "\"; filename=\"tent.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n";
-  String tail = String("\r\n--") + boundary + "--\r\n";
+void tgSetupClient(WiFiClientSecure &c) {
+  c.setInsecure();
+  c.setTimeout(8);              // seconds (Core 2.x); the defaults (30 s connect, 120 s TLS
+  c.setHandshakeTimeout(12);    // handshake) would hang on a dead internet link
+}
 
-  client.print(String("POST /bot") + TELEGRAM_BOT_TOKEN + (asFile ? "/sendDocument" : "/sendPhoto") + " HTTP/1.1\r\n"
-               "Host: api.telegram.org\r\n"
-               "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n"
-               "Content-Length: " + String(head.length() + shot.len + tail.length()) + "\r\n"
-               "Connection: close\r\n\r\n");
-  client.print(head);
-  for (size_t off = 0; off < shot.len;) {
-    feedWdt();
-    size_t n = min((size_t)2048, shot.len - off);
-    size_t w = client.write(shot.buf + off, n);
-    if (w == 0) {
-      client.stop();
-      tgLastResult = "upload aborted";
-      return 0;
-    }
-    off += w;
+// false = the connection broke off
+bool tgWriteAll(WiFiClientSecure &c, const uint8_t *p, size_t n) {
+  while (n) {
+    esp_task_wdt_reset();
+    size_t w = c.write(p, min(n, (size_t)2048));
+    if (w == 0) return false;
+    p += w;
+    n -= w;
   }
-  client.print(tail);
+  return true;
+}
+bool tgWriteAll(WiFiClientSecure &c, const String &s) { return tgWriteAll(c, (const uint8_t *)s.c_str(), s.length()); }
 
-  // wait for {"ok":true ...}
+// Telegram's answer to an upload (the request says "Connection: close").
+//  1 = confirmed, -1 = no usable answer (probably arrived: not repeated),
+// -2 = refused (desc says why), 0 = Telegram busy or overloaded (429 / 5xx): try again later
+int tgReadAnswer(WiFiClientSecure &c, String &desc) {
   String resp;
-  uint32_t t0 = millis();
-  while (millis() - t0 < 20000 && (client.connected() || client.available())) {
-    while (client.available() && resp.length() < 2000) resp += (char)client.read();
-    if (resp.indexOf("\"ok\":") >= 0) break;
-    feedWdt();
+  uint8_t buf[256];
+  for (uint32_t t0 = millis(); millis() - t0 < 20000;) {
+    esp_task_wdt_reset();
+    if (c.available() > 0) {
+      int r = c.read(buf, sizeof(buf));
+      if (r > 0 && resp.length() < 4096) resp.concat((const char *)buf, r);
+      if (resp.indexOf("\"ok\":true") >= 0) break;
+      continue;
+    }
+    if (!c.connected()) break;
     delay(10);
   }
-  client.stop();
-
-  if (resp.indexOf("\"ok\":true") >= 0) {
-    tgLastOk = timeValid() ? time(nullptr) : 0;
-    tgLastResult = "sent";
-    return 1;
-  }
+  int code = resp.startsWith("HTTP/1.") ? resp.substring(9, 12).toInt() : 0;
   int d = resp.indexOf("\"description\":\"");
-  if (d >= 0) {                           // Telegram refused it and says why
-    tgLastResult = resp.substring(d + 15, resp.indexOf('"', d + 15));
-    return 0;
-  }
-  tgLastResult = "uploaded, no confirmation";
+  if (d >= 0) desc = resp.substring(d + 15, resp.indexOf('"', d + 15));
+  if (resp.indexOf("\"ok\":true") >= 0) return 1;
+  if (code == 429 || code >= 500) { if (d < 0) desc = "Telegram busy (" + String(code) + ")"; return 0; }
+  if (code >= 400) { if (d < 0) desc = "refused (" + String(code) + ")"; return -2; }
+  desc = "uploaded, no confirmation";
   return -1;
 }
 
-// Fresh picture -> SD card -> Telegram. Same return values as tgSendShot().
-int photoJob(const char *title) {
-  if (!capture()) { tgLastResult = "capture failed"; return 0; }
+int tgPostMessage(TgJob &j, String &desc) {
+  WiFiClientSecure c;
+  tgSetupClient(c);
+  esp_task_wdt_reset();
+  if (!c.connect("api.telegram.org", 443)) { desc = "no connection to Telegram"; return 0; }
+  String text = j.text;
+  if (j.createdT && millis() - j.createdMs > 120000)     // sent late: say when it happened
+    text = "\xE2\x8F\xB1 " + timeStr(j.createdT, "%d.%m. %H:%M") + " \xC2\xB7 " + text;
+  JsonDocument doc;
+  doc["chat_id"] = j.chat;
+  doc["text"] = text;
+  if (j.parseMode.length()) doc["parse_mode"] = j.parseMode;
+  doc["disable_web_page_preview"] = true;
+  String body;
+  serializeJson(doc, body);
+  String head = String("POST /bot") + TELEGRAM_BOT_TOKEN + "/sendMessage HTTP/1.1\r\nHost: api.telegram.org\r\n"
+                "Content-Type: application/json\r\nContent-Length: " + String(body.length()) +
+                "\r\nConnection: close\r\n\r\n";
+  if (!tgWriteAll(c, head) || !tgWriteAll(c, body)) { c.stop(); desc = "upload broke off"; return 0; }
+  int r = tgReadAnswer(c, desc);
+  c.stop();
+  return r;
+}
+
+int tgPostPhoto(TgJob &j, String &desc) {
+  WiFiClientSecure c;
+  tgSetupClient(c);
+  esp_task_wdt_reset();
+  if (!c.connect("api.telegram.org", 443)) { desc = "no connection to Telegram"; return 0; }
+  const bool asFile = CAM_TELEGRAM_AS_FILE;
+  const char *boundary = "GreenGuardianCamBoundary";
+  String head;
+  head += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n" + j.chat + "\r\n";
+  head += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n" + j.text + "\r\n";
+  head += String("--") + boundary + "\r\nContent-Disposition: form-data; name=\"" + (asFile ? "document" : "photo") +
+          "\"; filename=\"tent.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n";
+  String tail = String("\r\n--") + boundary + "--\r\n";
+  String req = String("POST /bot") + TELEGRAM_BOT_TOKEN + (asFile ? "/sendDocument" : "/sendPhoto") + " HTTP/1.1\r\n"
+               "Host: api.telegram.org\r\n"
+               "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n"
+               "Content-Length: " + String(head.length() + j.len + tail.length()) + "\r\n"
+               "Connection: close\r\n\r\n";
+  if (!tgWriteAll(c, req) || !tgWriteAll(c, head) || !tgWriteAll(c, j.jpg, j.len) || !tgWriteAll(c, tail)) {
+    c.stop();
+    desc = "upload broke off";
+    return 0;
+  }
+  int r = tgReadAnswer(c, desc);
+  c.stop();
+  return r;
+}
+
+// a job is done (r = 1 confirmed, -1 unconfirmed, -2 refused / dropped)
+void tgFinish(TgJob &j, int r, const String &desc) {
+  if (r == 1 || r == -1) tgSentCount++;
+  else { tgDroppedCount++; logEvent("Telegram: %.42s", desc.c_str()); }
+  if (j.photo) tgSetLast(r == 1, r == 1 ? "sent" : desc.c_str());
+  if (j.testId) {
+    portENTER_CRITICAL(&tgMux);
+    strlcpy(tgTestInfo, r == 1 ? "Message sent" : desc.c_str(), sizeof(tgTestInfo));
+    tgTestResult = r;
+    tgTestDone = j.testId;
+    portEXIT_CRITICAL(&tgMux);
+  }
+}
+
+// ---- commands: long polling on one TLS connection that stays open ----
+// The request waits up to TG_LONGPOLL_S on Telegram's side; the task only looks for the answer
+// between its other jobs, and a command is answered right away.
+constexpr int TG_LONGPOLL_S = 25;
+WiFiClientSecure tgPoll;
+bool tgPollWaiting = false;          // request sent, answer not complete yet
+uint32_t tgPollSentMs = 0, tgPollNextMs = 0;
+String tgPollBuf;
+long long tgOffset = 0;              // next update_id; asking for it confirms all before
+volatile uint32_t tgPollConnects = 0, tgPollAnswers = 0, tgPollErrors = 0;
+volatile time_t tgPollLastOk = 0;
+volatile bool tgPollOpen = false;
+
+void tgPollDrop(uint32_t retryMs) {
+  tgPoll.stop();
+  tgPollOpen = false;
+  tgPollWaiting = false;
+  tgPollBuf = "";
+  tgPollNextMs = millis() + retryMs;
+}
+
+// Complete HTTP answer in tgPollBuf? Then its status and body. (Content-Length or chunked.)
+bool tgPollBody(int &status, String &body, bool &close) {
+  int he = tgPollBuf.indexOf("\r\n\r\n");
+  if (he < 0) return false;
+  String head = tgPollBuf.substring(0, he);
+  head.toLowerCase();
+  status = head.length() > 12 ? head.substring(9, 12).toInt() : 0;
+  close = head.indexOf("connection: close") >= 0;
+  size_t start = he + 4;
+  int p = head.indexOf("content-length:");
+  if (p >= 0) {
+    size_t len = head.substring(p + 15).toInt();
+    if (tgPollBuf.length() < start + len) return false;
+    body = tgPollBuf.substring(start, start + len);
+    return true;
+  }
+  if (head.indexOf("transfer-encoding: chunked") < 0) return false;   // unusual: the timeout handles it
+  String out;
+  size_t pos = start;
+  for (;;) {
+    int eol = tgPollBuf.indexOf("\r\n", pos);
+    if (eol < 0) return false;
+    size_t n = strtoul(tgPollBuf.substring(pos, eol).c_str(), nullptr, 16);
+    if (n == 0) { body = out; return true; }
+    if (tgPollBuf.length() < eol + 2 + n + 2) return false;
+    out += tgPollBuf.substring(eol + 2, eol + 2 + n);
+    pos = eol + 2 + n + 2;
+  }
+}
+
+// getUpdates answer -> commands for loop(). false = not a valid answer.
+bool tgHandleUpdates(const String &body) {
+  JsonDocument doc;
+  if (deserializeJson(doc, body) || !(doc["ok"] | false)) return false;
+  for (JsonObject u : doc["result"].as<JsonArray>()) {
+    long long id = u["update_id"] | 0LL;
+    if (id >= tgOffset) tgOffset = id + 1;
+    JsonObject m = u["message"];
+    if (m.isNull()) continue;
+    char chat[24] = "";
+    serializeJson(m["chat"]["id"], chat, sizeof(chat));
+    TgIn *in = new (std::nothrow) TgIn{chat, m["text"] | ""};
+    if (in && xQueueSend(tgInQ, &in, 0) != pdTRUE) { delete in; logEvent("Telegram command dropped (queue full)"); }
+  }
+  return true;
+}
+
+void tgPollStep() {
+  uint32_t now = millis();
+  if (!tgPollWaiting) {
+    if ((int32_t)(now - tgPollNextMs) < 0 || tgBackingOff()) return;
+    if (!tgPoll.connected()) {
+      esp_task_wdt_reset();
+      tgPollConnects++;
+      bool ok = tgPoll.connect("api.telegram.org", 443);
+      esp_task_wdt_reset();
+      tgResult(ok);
+      if (!ok) { tgPollErrors++; tgPollDrop(5000); return; }
+      tgPollOpen = true;
+    }
+    char req[256];
+    int n = snprintf(req, sizeof(req),
+                     "GET /bot%s/getUpdates?offset=%lld&limit=5&timeout=%d HTTP/1.1\r\n"
+                     "Host: api.telegram.org\r\nConnection: keep-alive\r\n\r\n",
+                     TELEGRAM_BOT_TOKEN, tgOffset, TG_LONGPOLL_S);
+    if (n <= 0 || n >= (int)sizeof(req) || !tgWriteAll(tgPoll, (const uint8_t *)req, n)) {
+      tgPollErrors++;
+      tgPollDrop(2000);
+      return;
+    }
+    tgPollWaiting = true;
+    tgPollSentMs = now;
+    tgPollBuf = "";
+    return;
+  }
+  // waiting: take what has arrived (does not block)
+  uint8_t buf[512];
+  for (int i = 0; i < 16 && tgPoll.available() > 0; i++) {
+    int r = tgPoll.read(buf, sizeof(buf));
+    if (r <= 0) break;
+    tgPollBuf.concat((const char *)buf, r);
+  }
+  int status = 0;
+  bool close = false;
+  String body;
+  if (tgPollBody(status, body, close)) {
+    tgPollWaiting = false;
+    tgPollBuf = "";
+    if (close) { tgPoll.stop(); tgPollOpen = false; }
+    if (status == 200 && tgHandleUpdates(body)) {
+      tgPollAnswers++;
+      tgPollLastOk = timeValid() ? time(nullptr) : 0;
+      tgResult(true);
+      tgPollNextMs = millis();       // ask again right away (the next long poll)
+    } else {
+      tgPollErrors++;
+      // 409 = another program polls this bot, 429 = too many requests: wait longer
+      tgPollNextMs = millis() + (status == 409 || status == 429 ? 30000 : 5000);
+    }
+    return;
+  }
+  if (tgPollBuf.length() > 32768) { tgPollErrors++; tgPollDrop(5000); return; }
+  if (now - tgPollSentMs > (TG_LONGPOLL_S + 15) * 1000UL) { tgPollErrors++; tgPollDrop(1000); return; }
+  if (!tgPoll.connected()) tgPollDrop(1000);   // Telegram closed the connection: open a new one
+}
+
+// ---- the task ----
+void tgTaskFn(void *) {
+  esp_task_wdt_add(NULL);              // a hang in here restarts the camera as well
+  std::deque<TgJob *> box;
+  for (;;) {
+    esp_task_wdt_reset();
+    tgTaskBeat = millis();
+    TgJob *nj;
+    while (xQueueReceive(tgOutQ, &nj, 0) == pdTRUE) {
+      box.push_back(nj);
+      size_t photos = 0;
+      for (TgJob *b : box) photos += b->photo;
+      // full: the oldest photo goes first (pictures are big), else the oldest message
+      while (box.size() > TG_BOX_MAX || photos > TG_BOX_MAX_PHOTOS) {
+        auto it = box.begin();
+        if (photos > TG_BOX_MAX_PHOTOS) while (!(*it)->photo) ++it;
+        TgJob *old = *it;
+        box.erase(it);
+        photos -= old->photo;
+        tgFinish(*old, -2, "outbox full, oldest dropped");
+        delete old;
+      }
+    }
+    tgPending = box.size();
+    bool wifi = WiFi.status() == WL_CONNECTED;
+    if (wifi && !box.empty() && !tgBackingOff()) {
+      TgJob *j = box.front();
+      String desc;
+      int r;
+      if (millis() - j->createdMs > TG_MAX_AGE_MS) {
+        r = -2;
+        desc = "not through for 12 h, dropped";
+      } else {
+        r = j->photo ? tgPostPhoto(*j, desc) : tgPostMessage(*j, desc);
+        if (r == -2 && !j->photo && j->parseMode.length() && desc.indexOf("parse") >= 0) {
+          j->parseMode = "";               // formatting refused: send it as plain text
+          r = tgPostMessage(*j, desc);
+        }
+        tgResult(r == 1 || r == -2);      // an answer from Telegram = the internet works
+      }
+      if (r != 0) {                        // done; 0 = stays first in line, next try after the pause
+        tgFinish(*j, r, desc);
+        box.pop_front();
+        delete j;
+      }
+      tgPending = box.size();
+    }
+    if (wifi) tgPollStep();
+    else if (tgPollWaiting || tgPollOpen) tgPollDrop(5000);
+    vTaskDelay(pdMS_TO_TICKS(box.empty() ? 50 : 10));
+  }
+}
+
+// ---- used by loop() ----
+bool tgQueue(TgJob *j) {
+  if (!j) return false;
+  if (!tgEnabled() || !tgOutQ) { delete j; return false; }
+  j->createdMs = millis();
+  j->createdT = timeValid() ? time(nullptr) : 0;
+  if (xQueueSend(tgOutQ, &j, 0) != pdTRUE) {
+    delete j;
+    logEvent("Telegram queue full, message dropped");
+    return false;
+  }
+  return true;
+}
+
+// Queues a message; true = it will be sent (also after an internet outage).
+bool tgSendTo(const String &chat, const String &msg, const char *parseMode = "HTML") {
+  TgJob *j = new (std::nothrow) TgJob;
+  if (!j) return false;
+  j->chat = chat;
+  j->text = msg;
+  j->parseMode = parseMode;
+  return tgQueue(j);
+}
+bool tgSend(const String &msg) { return tgSendTo(TELEGRAM_CHAT_ID, msg); }
+
+bool tgQueuePhoto(const uint8_t *jpg, size_t len, const String &caption) {
+  TgJob *j = new (std::nothrow) TgJob;
+  if (!j) return false;
+  j->jpg = (uint8_t *)(psramFound() ? ps_malloc(len) : malloc(len));
+  if (!j->jpg) { delete j; return false; }
+  memcpy(j->jpg, jpg, len);
+  j->len = len;
+  j->photo = true;
+  j->chat = TELEGRAM_CHAT_ID;
+  j->text = caption;
+  return tgQueue(j);
+}
+
+// Dashboard test button: queues a message and waits for the real result (max. 25 s).
+int tgTest(const String &msg, String &info) {
+  TgJob *j = new (std::nothrow) TgJob;
+  if (!j) { info = "out of memory"; return 0; }
+  uint32_t id = esp_random() | 1;
+  j->chat = TELEGRAM_CHAT_ID;
+  j->text = msg;
+  j->parseMode = "HTML";
+  j->testId = id;
+  if (!tgQueue(j)) { info = "Telegram is not configured or the queue is full"; return 0; }
+  for (uint32_t t0 = millis(); millis() - t0 < 25000;) {
+    feedWdt();
+    delay(50);
+    if (tgTestDone == id) {
+      char b[sizeof(tgTestInfo)];
+      portENTER_CRITICAL(&tgMux);
+      memcpy(b, tgTestInfo, sizeof(b));
+      int r = tgTestResult;
+      portEXIT_CRITICAL(&tgMux);
+      info = b;
+      return r;
+    }
+  }
+  info = "Not through yet - it stays queued and is sent as soon as Telegram is reachable";
+  return 0;
+}
+
+void startTelegram() {
+  tgOutQ = xQueueCreate(16, sizeof(TgJob *));
+  tgInQ = xQueueCreate(8, sizeof(TgIn *));
+  tgSetupClient(tgPoll);
+  // core 0 next to WiFi; loop() (dashboard) keeps core 1 for itself. 14 KB: TLS needs a deep stack.
+  xTaskCreatePinnedToCore(tgTaskFn, "telegram", 14336, nullptr, 1, &tgTask, 0);
+}
+
+// Fresh picture -> SD card -> Telegram outbox. false = no picture.
+bool photoJob(const char *title) {
+  if (!capture()) { tgSetLast(false, "capture failed"); return false; }
   saveShotToSd();
   String caption = String("\xF0\x9F\x93\xB8 ") + title;           // camera emoji
   if (shot.t) caption += " \xC2\xB7 " + timeStr(shot.t, "%d.%m.%Y %H:%M");
-  int r = tgSendShot(caption);
-  Serial.printf("Telegram photo: %s\n", tgLastResult.c_str());
-  return r;
+  if (!tgQueuePhoto(shot.buf, shot.len, caption)) { tgSetLast(false, "not queued (memory or queue full)"); return false; }
+  tgSetLast(false, "queued");
+  return true;
 }
 
 void checkDailyPhoto() {
@@ -482,17 +967,20 @@ void checkDailyPhoto() {
   int key = (lt.tm_year + 1900) * 1000 + lt.tm_yday;
   if (lt.tm_hour != CAM_PHOTO_HOUR || key == lastPhotoKey) return;
 
-  // at most 3 tries per day, 5 minutes apart
+  // at most 3 tries per day, 5 minutes apart (only a failed capture counts; sending is the
+  // outbox's job and is retried there)
   if (photoTryKey != key) { photoTryKey = key; photoTries = 0; }
   if (photoTries >= 3 || (photoTries > 0 && millis() - photoTryMs < 5UL * 60UL * 1000UL)) return;
   photoTries++;
   photoTryMs = millis();
 
-  if (photoJob("Daily tent photo") != 0) {
+  if (photoJob("Daily tent photo")) {
     lastPhotoKey = key;
     prefs.begin("ggcam", false);
     prefs.putInt("photoKey", lastPhotoKey);
     prefs.end();
+  } else if (photoTries >= 3) {
+    logEvent("Daily photo failed 3 times");
   }
 }
 
@@ -606,6 +1094,8 @@ bool sensorRebooted = false;     // set when the sensor's uptime jumped back
 uint32_t sensorRebootReason = 0;
 bool sensorRebootDar = false;
 char sensorRebootCause[25];
+uint32_t senLost = 0;          // state packets that never arrived (gaps in seq)
+const char *resetText(uint32_t r);
 
 // Takes over the newest sensor packet (if any) and refreshes the grow values.
 void handleSensor() {
@@ -623,7 +1113,16 @@ void handleSensor() {
       sensorRebootDar = s.flags & GG_F_DAR_BOOT;
       memcpy(sensorRebootCause, s.restartCause, sizeof(s.restartCause));
       sensorRebootCause[24] = 0;
+      logEvent("Sensor restarted: %s", ggResetText(resetText(s.resetReason), sensorRebootCause).c_str());
+    } else if (senSeenMs) {                          // same run: what changed?
+      if (s.seq > sen.seq + 1 && s.seq - sen.seq < 100000) senLost += s.seq - sen.seq - 1;
+      if ((s.flags ^ sen.flags) & GG_F_DHT_OK) logEvent(s.flags & GG_F_DHT_OK ? "DHT22 delivers values again" : "DHT22 not responding");
+      if ((s.flags ^ sen.flags) & GG_F_WIFI) logEvent(s.flags & GG_F_WIFI ? "Sensor joined the WiFi (updates possible)" : "Sensor left the WiFi");
+      if (s.rescans > sen.rescans) logEvent("Sensor searched the WiFi channel (%u)", s.rescans);
+      if (s.fallbacks > sen.fallbacks) logEvent("Sensor joined WiFi by itself (camera silent)");
+      if ((sen.flags & GG_F_OTA_PENDING) && !(s.flags & GG_F_OTA_PENDING)) logEvent("Sensor firmware confirmed");
     }
+    if (senSeenMs && s.build != sen.build) logEvent("Sensor firmware %08X", (unsigned)s.build);
     // settings of the old all-in-one sensor firmware: taken over once
     if (!growPrefsSaved) {
       if (s.legacyReportHour != -2) {
@@ -709,9 +1208,6 @@ float calcHeatIndex(float t, float rh) {
 // ----------------------------------------------------------------------------
 //  Grow logic (moved here from the sensor ESP32)
 // ----------------------------------------------------------------------------
-WiFiClientSecure tgClient;
-UniversalTelegramBot bot(TELEGRAM_BOT_TOKEN, tgClient);
-
 String fmt(float v, int dec, const char *unit = "") {
   if (isnan(v)) return "--";
   return String(v, dec) + unit;
@@ -768,47 +1264,6 @@ bool hotAlertActive = false, coldAlertActive = false;
 int waterWindow[6];
 int waterWindowIdx = 0, waterWindowCount = 0;
 
-uint8_t tgFailures = 0;
-uint32_t tgRetryAt = 0;
-bool tgBackingOff() { return tgFailures >= 2 && (int32_t)(millis() - tgRetryAt) < 0; }
-void tgResult(bool ok) {
-  if (ok) { tgFailures = 0; return; }
-  if (tgFailures < 10) tgFailures++;
-  uint32_t wait = min<uint32_t>(8000UL << min<uint8_t>(tgFailures, 5), 180000UL);  // 16 / 32 / 64 / 128 / 180 s
-  tgRetryAt = millis() + wait;
-}
-
-// Single-shot send: bot.sendMessage() re-POSTs for up to 8 s when the reply is slow
-// (weak WiFi), which delivered the same message 2-3 times.
-bool tgSendTo(const String &chatId, const String &msg, const char *parseMode = "HTML") {
-  feedWdt();
-  JsonDocument doc;
-  JsonObject payload = doc.to<JsonObject>();
-  payload["chat_id"] = chatId;
-  payload["text"] = msg;
-  if (strlen(parseMode)) payload["parse_mode"] = parseMode;
-  String response = bot.sendPostToTelegram(bot.buildCommand("sendMessage"), payload);
-  tgClient.stop();
-  feedWdt();
-  bool ok = bot.checkForOkResponse(response);
-  tgResult(ok || response.length() > 0);   // any answer means the internet works
-  return ok;
-}
-
-// Returns the real result (Telegram confirmed delivery); used by the dashboard test button.
-bool tgSendChecked(const String &msg) {
-  if (!tgEnabled() || WiFi.status() != WL_CONNECTED) return false;
-  return tgSendTo(TELEGRAM_CHAT_ID, msg);
-}
-
-// Fire-and-forget for alerts/reports: never retry, a lost reply usually still means delivered.
-// Returns false only if nothing was attempted (no WiFi / internet known down), so alerts retry later.
-bool tgSend(const String &msg) {
-  if (!tgEnabled() || WiFi.status() != WL_CONNECTED || tgBackingOff()) return false;
-  tgSendTo(TELEGRAM_CHAT_ID, msg);
-  return true;
-}
-
 String statusReport(const char *title) {
   float vpd = calcVpd(avgTemp, avgHum);
   String s = "🌿 <b>" + String(title) + "</b>\n\n";
@@ -836,27 +1291,8 @@ void markWatered(bool notify) {
 }
 
 // ----------------------------------------------------------------------------
-//  Telegram commands: long polling on one TLS connection that stays open.
-//  The request waits up to TG_LONGPOLL_S on Telegram's side; loop() only looks for the answer
-//  every 50 ms, so nothing blocks while waiting and a command is answered right away.
-//  (Before: a new TLS connection every 8 s, ~10,000 handshakes a day.)
+//  Telegram commands (from the worker's queue); handled here because loop() owns the grow state
 // ----------------------------------------------------------------------------
-constexpr int TG_LONGPOLL_S = 25;
-WiFiClientSecure tgPoll;
-bool tgPollWaiting = false;          // request sent, answer not complete yet
-uint32_t tgPollSentMs = 0, tgPollNextMs = 0;
-String tgPollBuf;
-long long tgOffset = 0;              // next update_id; asking for it confirms all before
-uint32_t tgPollConnects = 0, tgPollAnswers = 0, tgPollErrors = 0;
-time_t tgPollLastOk = 0;
-
-void tgPollDrop(uint32_t retryMs) {
-  tgPoll.stop();
-  tgPollWaiting = false;
-  tgPollBuf = "";
-  tgPollNextMs = millis() + retryMs;
-}
-
 void tgCommand(const String &chat, String cmd) {
   if (chat != TELEGRAM_CHAT_ID) {
     tgSendTo(chat, "🚫 This is a private grow. Your chat ID is: " + chat, "");
@@ -870,124 +1306,25 @@ void tgCommand(const String &chat, String cmd) {
     tgSend("🚿 Watering logged. 💚");
   } else if (cmd.startsWith("/photo")) {
     tgRequested = true;              // the camera sends the picture itself, no extra message
+  } else if (cmd.startsWith("/log")) {
+    tgSend("📋 <b>Last events</b>\n\n" + eventsText(15));
   } else {
     tgSend(String("🌿 <b>Green Guardian</b>\n\n"
                   "/status – current values\n"
                   "/watered – log a watering\n"
                   "/photo – picture from the tent camera\n"
+                  "/log – last events (restarts, outages)\n"
                   "/help – this message\n\n"
                   "Dashboard: http://") + WiFi.localIP().toString() + "  or  http://" HOSTNAME ".local");
   }
 }
 
-// Complete HTTP answer in tgPollBuf? Then its status and body. (Content-Length or chunked.)
-bool tgPollBody(int &status, String &body, bool &close) {
-  int he = tgPollBuf.indexOf("\r\n\r\n");
-  if (he < 0) return false;
-  String head = tgPollBuf.substring(0, he);
-  head.toLowerCase();
-  status = head.length() > 12 ? head.substring(9, 12).toInt() : 0;
-  close = head.indexOf("connection: close") >= 0;
-  size_t start = he + 4;
-  int p = head.indexOf("content-length:");
-  if (p >= 0) {
-    size_t len = head.substring(p + 15).toInt();
-    if (tgPollBuf.length() < start + len) return false;
-    body = tgPollBuf.substring(start, start + len);
-    return true;
+void tgProcessInbox() {
+  TgIn *in;
+  while (tgInQ && xQueueReceive(tgInQ, &in, 0) == pdTRUE) {
+    tgCommand(in->chat, in->text);
+    delete in;
   }
-  if (head.indexOf("transfer-encoding: chunked") < 0) return false;   // unusual: the timeout handles it
-  String out;
-  size_t pos = start;
-  for (;;) {
-    int eol = tgPollBuf.indexOf("\r\n", pos);
-    if (eol < 0) return false;
-    size_t n = strtoul(tgPollBuf.substring(pos, eol).c_str(), nullptr, 16);
-    if (n == 0) { body = out; return true; }
-    if (tgPollBuf.length() < eol + 2 + n + 2) return false;
-    out += tgPollBuf.substring(eol + 2, eol + 2 + n);
-    pos = eol + 2 + n + 2;
-  }
-}
-
-// getUpdates answer -> commands. false = not a valid answer.
-bool tgHandleUpdates(const String &body) {
-  JsonDocument doc;
-  if (deserializeJson(doc, body) || !(doc["ok"] | false)) return false;
-  for (JsonObject u : doc["result"].as<JsonArray>()) {
-    long long id = u["update_id"] | 0LL;
-    if (id >= tgOffset) tgOffset = id + 1;
-    JsonObject m = u["message"];
-    if (m.isNull()) continue;
-    char chat[24] = "";
-    serializeJson(m["chat"]["id"], chat, sizeof(chat));
-    tgCommand(chat, m["text"] | "");
-    feedWdt();
-  }
-  return true;
-}
-
-void tgPollStep() {
-  if (!tgEnabled()) return;
-  uint32_t now = millis();
-  if (WiFi.status() != WL_CONNECTED) {
-    if (tgPollWaiting || tgPoll.connected()) tgPollDrop(5000);
-    return;
-  }
-  if (!tgPollWaiting) {
-    if ((int32_t)(now - tgPollNextMs) < 0 || tgBackingOff()) return;
-    if (!tgPoll.connected()) {
-      feedWdt();
-      tgPollConnects++;
-      bool ok = tgPoll.connect("api.telegram.org", 443);
-      feedWdt();
-      tgResult(ok);
-      if (!ok) { tgPollErrors++; tgPollDrop(5000); return; }
-    }
-    char req[256];
-    int n = snprintf(req, sizeof(req),
-                     "GET /bot%s/getUpdates?offset=%lld&limit=5&timeout=%d HTTP/1.1\r\n"
-                     "Host: api.telegram.org\r\nConnection: keep-alive\r\n\r\n",
-                     TELEGRAM_BOT_TOKEN, tgOffset, TG_LONGPOLL_S);
-    if (n <= 0 || n >= (int)sizeof(req) || tgPoll.write((const uint8_t *)req, n) != (size_t)n) {
-      tgPollErrors++;
-      tgPollDrop(2000);
-      return;
-    }
-    tgPollWaiting = true;
-    tgPollSentMs = now;
-    tgPollBuf = "";
-    return;
-  }
-  // waiting: take what has arrived (does not block)
-  uint8_t buf[512];
-  for (int i = 0; i < 16 && tgPoll.available() > 0; i++) {
-    int r = tgPoll.read(buf, sizeof(buf));
-    if (r <= 0) break;
-    tgPollBuf.concat((const char *)buf, r);
-  }
-  int status = 0;
-  bool close = false;
-  String body;
-  if (tgPollBody(status, body, close)) {
-    tgPollWaiting = false;
-    tgPollBuf = "";
-    if (close) tgPoll.stop();
-    if (status == 200 && tgHandleUpdates(body)) {
-      tgPollAnswers++;
-      tgPollLastOk = timeValid() ? time(nullptr) : 0;
-      tgResult(true);
-      tgPollNextMs = millis();       // ask again right away (the next long poll)
-    } else {
-      tgPollErrors++;
-      // 409 = another program polls this bot, 429 = too many requests: wait longer
-      tgPollNextMs = millis() + (status == 409 || status == 429 ? 30000 : 5000);
-    }
-    return;
-  }
-  if (tgPollBuf.length() > 32768) { tgPollErrors++; tgPollDrop(5000); return; }
-  if (now - tgPollSentMs > (TG_LONGPOLL_S + 15) * 1000UL) { tgPollErrors++; tgPollDrop(1000); return; }
-  if (!tgPoll.connected()) tgPollDrop(1000);   // Telegram closed the connection: open a new one
 }
 
 void recordHistory() {
@@ -1162,8 +1499,12 @@ void handleCoreDump() {
 }
 
 void sendResult(bool ok, const String &msg) {
-  server.send(ok ? 200 : 400, "application/json",
-              String("{\"ok\":") + (ok ? "true" : "false") + ",\"msg\":\"" + msg + "\"}");
+  JsonDocument doc;
+  doc["ok"] = ok;
+  doc["msg"] = msg;
+  String out;
+  serializeJson(doc, out);
+  server.send(ok ? 200 : 400, "application/json", out);
 }
 
 void handleWatered() {
@@ -1173,8 +1514,9 @@ void handleWatered() {
 
 void handleTelegramTest() {
   if (!tgEnabled()) return sendResult(false, "Telegram is not configured (see config.h)");
-  bool ok = tgSendChecked(statusReport("Test from the dashboard"));
-  sendResult(ok, ok ? "Message sent" : "Sending failed");
+  String info;
+  int r = tgTest(statusReport("Test from the dashboard"), info);
+  sendResult(r == 1, info);
 }
 
 // ----------------------------------------------------------------------------
@@ -1185,6 +1527,13 @@ bool senOfflineAlert = false;
 bool senRebootMsgPending = false;
 
 void checkSensorLink() {
+  static bool wasOnline = false;
+  bool on = sensorOnline();
+  if (on != wasOnline) {
+    wasOnline = on;
+    if (on) logEvent("Sensor link up (channel %u)", sen.channel);
+    else logEvent("Sensor link lost");
+  }
   if (sensorRebooted) { sensorRebooted = false; senRebootMsgPending = true; }
   if (senRebootMsgPending && tgSend(String("🔄 <b>Sensor ESP restarted</b>\nReason: ") + ggResetText(resetText(sensorRebootReason), sensorRebootCause) +
                                     (sensorRebootDar ? " (DHT22 not responding for 5 min)" : ""))) {
@@ -1246,6 +1595,8 @@ void handleData() {
   d["dhtErrors"] = sen.dhtErrors;
   d["warmingUp"] = sensorOnline() && (sen.flags & GG_F_WARMING_UP);
   d["resetReason"] = ggResetText(resetReasonText(), ggLastCause);
+  d["firmware"] = GG_BUILD_TEXT;
+  d["firmwareState"] = ggOtaStateText();
   size_t cdAddr = 0, cdSize = 0;
   d["coredump"] = esp_core_dump_image_get(&cdAddr, &cdSize) == ESP_OK ? cdSize : 0;
 
@@ -1260,6 +1611,13 @@ void handleData() {
     s["uptime"] = sen.uptime;
     s["txOk"] = sen.txOk;
     s["txFail"] = sen.txFail;
+    s["lost"] = senLost;
+    s["rescans"] = sen.rescans;
+    s["fallbacks"] = sen.fallbacks;
+    char b[9];
+    snprintf(b, sizeof(b), "%08X", (unsigned)sen.build);
+    s["build"] = b;
+    s["probation"] = (bool)(sen.flags & GG_F_OTA_PENDING);
     s["channel"] = sen.channel;
     s["wifi"] = (bool)(sen.flags & GG_F_WIFI);
     if (sen.ip) s["ip"] = IPAddress(sen.ip).toString();
@@ -1298,6 +1656,7 @@ void handleData() {
   c["refresh"] = CAM_SNAPSHOT_MAX_AGE_S;
   c["photoHour"] = CAM_PHOTO_HOUR;
   c["lastTg"] = (uint32_t)tgLastOk;
+  c["tgQueue"] = tgPending;
   c["sd"] = sdOk;
   c["sensorOk"] = camOk;
   c["uptime"] = millis() / 1000;
@@ -1491,7 +1850,7 @@ void handleStatus() {
   d["photoHour"] = CAM_PHOTO_HOUR;
   d["telegram"] = tgEnabled();
   d["tgLastOk"] = (uint32_t)tgLastOk;
-  d["tgLastResult"] = tgLastResult;
+  d["tgLastResult"] = tgLastResultText();
   JsonObject sd = d["sd"].to<JsonObject>();
   sd["mounted"] = sdOk;
   if (sdOk) {
@@ -1509,14 +1868,38 @@ void handleStatus() {
   d["maxAlloc"] = ESP.getMaxAllocHeap();
   d["freePsram"] = ESP.getFreePsram();
   d["resetReason"] = ggResetText(resetReasonText(), ggLastCause);
-  JsonObject tp = d["tgPoll"].to<JsonObject>();   // Telegram long polling
-  tp["connects"] = tgPollConnects;
-  tp["answers"] = tgPollAnswers;
-  tp["errors"] = tgPollErrors;
-  tp["lastOk"] = (uint32_t)tgPollLastOk;
-  tp["open"] = (bool)tgPoll.connected();
+  d["firmware"] = GG_BUILD_TEXT;
+  d["firmwareState"] = ggOtaStateText();
+  JsonObject tg = d["tgWorker"].to<JsonObject>();   // Telegram task: outbox + long polling
+  tg["reachable"] = (bool)tgReachable;
+  tg["queued"] = tgPending;
+  tg["sent"] = tgSentCount;
+  tg["dropped"] = tgDroppedCount;
+  tg["pollConnects"] = tgPollConnects;
+  tg["pollAnswers"] = tgPollAnswers;
+  tg["pollErrors"] = tgPollErrors;
+  tg["pollLastOk"] = (uint32_t)tgPollLastOk;
+  tg["pollOpen"] = (bool)tgPollOpen;
+  tg["taskBeatAgoMs"] = millis() - tgTaskBeat;
+  tg["taskStackFree"] = tgTask ? uxTaskGetStackHighWaterMark(tgTask) : 0;
   String out;
   serializeJsonPretty(doc, out);
+  sendJson(200, out);
+}
+
+void handleEvents() {
+  GgEvent *copy = evCopy;
+  int n = eventsCopy(copy, EV_N);
+  JsonDocument doc;
+  JsonArray a = doc.to<JsonArray>();
+  for (int i = 0; i < n; i++) {
+    JsonObject o = a.add<JsonObject>();
+    o["t"] = copy[i].t;
+    o["up"] = copy[i].up;
+    o["text"] = copy[i].text;
+  }
+  String out;
+  serializeJson(doc, out);
   sendJson(200, out);
 }
 
@@ -1591,6 +1974,7 @@ void setupWeb() {
   server.on("/api/sensor-restart", HTTP_POST, handleSensorRestart);
   server.on("/snapshot.jpg", HTTP_GET, handleSnapshot);
   server.on("/status", HTTP_GET, handleStatus);
+  server.on("/events", HTTP_GET, handleEvents);
   server.on("/api/tune", HTTP_ANY, handleTune);
   server.on("/api/telegram-photo", HTTP_POST, handleTelegramPhoto);
   server.on("/sd", HTTP_GET, handleSdList);
@@ -1617,15 +2001,18 @@ void setupWifi() {
 void maintainWifi() {
   static uint32_t lostSince = 0, lastTry = 0;
   uint32_t now = millis();
-  if (WiFi.status() == WL_CONNECTED) { lostSince = 0; return; }
-  if (!lostSince) { lostSince = now; lastTry = now; Serial.println("WiFi lost"); }
+  if (WiFi.status() == WL_CONNECTED) {
+    if (lostSince) logEvent("WiFi back after %lu s", (unsigned long)((now - lostSince) / 1000));
+    lostSince = 0;
+    return;
+  }
+  if (!lostSince) { lostSince = now; lastTry = now; logEvent("WiFi lost"); }
   if (now - lastTry >= 20000) {                       // retry every 20 s
     lastTry = now;
     WiFi.disconnect();
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   }
   if (now - lostSince >= 10UL * 60UL * 1000UL) {      // 10 min without WiFi -> full restart
-    saveHistory();
     ggRestart("WiFi down 10 min");
   }
 }
@@ -1642,6 +2029,20 @@ static void *tlsCalloc(size_t n, size_t size) {
 }
 static void tlsFree(void *p) { heap_caps_free(p); }
 
+// A rolled-back update is reported once (the bootloader started the previous firmware again).
+void otaBootCheck() {
+  const esp_partition_t *bad = esp_ota_get_last_invalid_partition();
+  prefs.begin("ggcam", false);
+  uint32_t seen = prefs.getUInt("rbSeen", 0);
+  if (bad && seen != bad->address) {
+    logEvent("Update rolled back: new firmware did not start properly");
+    prefs.putUInt("rbSeen", bad->address);
+  } else if (!bad && seen) {
+    prefs.remove("rbSeen");
+  }
+  prefs.end();
+}
+
 void setup() {
   pinMode(PIN_FLASH_LED, OUTPUT);
   digitalWrite(PIN_FLASH_LED, LOW);
@@ -1652,6 +2053,7 @@ void setup() {
   delay(200);
   Serial.println("\n=== Green Guardian (tent camera + hub) ===");
   ggRestartCauseLoad();
+  ggOtaBegin();
   // TLS buffers (~40 KB per connection) in PSRAM instead of the scarce internal RAM; must be set
   // before the first TLS connection
   if (psramFound()) mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree);
@@ -1664,6 +2066,10 @@ void setup() {
   fsOk = LittleFS.begin(true);   // formats the partition on first use
   if (!fsOk) Serial.println("LittleFS mount failed - history won't survive restarts");
   loadHistory();
+  loadEvents();
+  logEvent("Start: %s", ggResetText(resetReasonText(), ggLastCause).c_str());
+  otaBootCheck();
+  ggBeforeRestart = [] { saveHistory(); saveEvents(); };
 
   camOk = initCamera();
   Serial.printf("Camera: %s (%s)\n", camOk ? "ok" : "FAILED", sensorName);
@@ -1672,18 +2078,20 @@ void setup() {
   setupWifi();
   setupNow();
   configTzTime(TZ_INFO, NTP_SERVER);
-  tgClient.setInsecure();
-  // defaults are 30 s connect + 120 s TLS handshake -> would trip the watchdog on a dead link
-  tgClient.setTimeout(8);             // seconds (Core 2.x)
-  tgClient.setHandshakeTimeout(12);   // seconds
-  tgPoll.setInsecure();
-  tgPoll.setTimeout(8);
-  tgPoll.setHandshakeTimeout(12);
 
   ArduinoOTA.setHostname(HOSTNAME);
   ArduinoOTA.setPassword(OTA_PASSWORD);
-  ArduinoOTA.onStart([] { wdtPause(); saveHistory(); });   // the upload blocks loop() for a while
-  ArduinoOTA.onEnd([] { ggRestartNote("OTA update"); });
+  ArduinoOTA.onStart([] {                                   // the upload blocks loop() for a while
+    wdtPause();
+    logEvent("Firmware update started");
+    saveHistory();
+    saveEvents();
+  });
+  ArduinoOTA.onEnd([] {
+    ggRestartNote("OTA update");
+    logEvent("Firmware update received");
+    saveEvents();
+  });
   ArduinoOTA.onError([](ota_error_t) { wdtResume(); });    // aborted update: watchdog back on
   ArduinoOTA.begin();
   MDNS.addService("http", "tcp", 80);
@@ -1692,6 +2100,7 @@ void setup() {
 
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
   wdtResume();
+  startTelegram();                    // after the watchdog setup: the task registers with it
 }
 
 // Heap guard: if internal RAM gets that low or fragmented, restart cleanly (settings, history
@@ -1700,19 +2109,20 @@ void checkHeap() {
   if (ESP.getFreeHeap() < 30000 || ESP.getMaxAllocHeap() < 16000) {
     Serial.printf("Low heap (free %u, block %u) - restarting\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     saveHistory();
-    ggRestart("low heap");
+    ggRestart("low heap");   // (history + event log are saved first)
   }
 }
 
 void loop() {
-  static uint32_t tWifi = 0, tDaily = 0, tCamRetry = 0, tHeap = 0, tHist = 0, tPersist = 0, tTg = 0, tWater = 0;
-  static bool sdTried = false, histSeeded = false;
+  static uint32_t tWifi = 0, tDaily = 0, tCamRetry = 0, tHeap = 0, tHist = 0, tWater = 0, tSec = 0, tCamCheck = 0, tEv = 0;
+  static bool sdTried = false, histSeeded = false, evTimesFixed = false;
   uint32_t now = millis();
 
   feedWdt();
   server.handleClient();
   ArduinoOTA.handle();
   handleSensor();
+  tgProcessInbox();
 
   if (now - tWifi >= 10000) {
     tWifi = now;
@@ -1722,13 +2132,27 @@ void loop() {
   }
   if (now - tDaily >= 30000) { tDaily = now; checkDailyPhoto(); checkDailyReport(); }
   if (now - tWater >= 30000) { tWater = now; checkWatering(); }
-  if (now - tTg >= 50) { tTg = now; tgPollStep(); }
   if (now - tHeap >= 60000) { tHeap = now; checkHeap(); }
   // one point every 5 min; the first one as soon as the sensor delivers averaged values
   if ((!histSeeded && sensorReady()) || (histSeeded && now - tHist >= HIST_INTERVAL_MS)) {
     tHist = now; histSeeded = true; recordHistory();
+    saveHistory();                    // every point: a power cut loses nothing
   }
-  if (now - tPersist >= 15UL * 60UL * 1000UL) { tPersist = now; saveHistory(); }
+  if (evDirty && now - tEv >= 10000) { tEv = now; saveEvents(); }
+  if (now - tSec >= 1000) {
+    tSec = now;
+    if (!evTimesFixed && timeValid()) { evTimesFixed = true; eventsFixTimes(); }
+    // a new firmware confirms itself once WiFi works; otherwise the bootloader goes back
+    if (ggOtaCheck(WiFi.status() == WL_CONNECTED && now > 30000)) logEvent("New firmware confirmed");
+    // the Telegram task registers with the watchdog; this is a second line of defence
+    if (tgTask && now - tgTaskBeat > 5UL * 60UL * 1000UL) ggRestart("Telegram task stuck");
+  }
+  // camera self-test: a picture at least every 30 min, so a hung camera is found (and
+  // restarted) long before the daily photo
+  if (camOk && (!shot.len || now - shot.ms > 30UL * 60UL * 1000UL) && now - tCamCheck >= 60000) {
+    tCamCheck = now;
+    capture();
+  }
   // SD card only after the network is up: formatting an unreadable card can take a while
   // and must not keep the camera off the network.
   if (!sdTried && now > 15000) {

@@ -32,6 +32,8 @@
 #include "config.h"
 #include "gg_now.h"
 #include "gg_restart.h"
+#include "gg_ota.h"
+#include "gg_build.h"
 
 #ifndef SENSOR_HOSTNAME
 #define SENSOR_HOSTNAME "greenguardian-sensor"   // OTA address while in WiFi
@@ -416,6 +418,7 @@ volatile uint32_t txOk = 0, txFail = 0;
 uint32_t seq = 0;
 uint8_t channel = 1;
 uint32_t lastScanMs = 0;
+uint16_t rescans = 0, fallbacks = 0;
 
 uint32_t lastCmdId = 0, ackId = 0;
 uint8_t ackResult = 0;
@@ -480,7 +483,8 @@ void sendState() {
   s.seq = ++seq;
   s.uptime = millis() / 1000;
   s.flags = (samples < AVG_N ? GG_F_WARMING_UP : 0) | (!isnan(avgTemp) ? GG_F_DHT_OK : 0) |
-            (wifiMode ? GG_F_WIFI : 0) | (darThisBoot ? GG_F_DAR_BOOT : 0) | (oledOk ? GG_F_OLED_OK : 0);
+            (wifiMode ? GG_F_WIFI : 0) | (darThisBoot ? GG_F_DAR_BOOT : 0) | (oledOk ? GG_F_OLED_OK : 0) |
+            (ggOtaPending ? GG_F_OTA_PENDING : 0);
   s.temp10 = to10(avgTemp);
   s.hum10 = to10(avgHum);
   s.soilPct = soilPct;
@@ -520,6 +524,9 @@ void sendState() {
   s.legacyWatered = legacyWatered;
   s.legacyReportKey = legacyReportKey;
   strncpy(s.restartCause, ggLastCause, sizeof(s.restartCause) - 1);
+  s.rescans = rescans;
+  s.fallbacks = fallbacks;
+  s.build = GG_BUILD;
   // unicast once the camera is known (gives a delivery report); broadcast while it is lost,
   // so a replaced camera is found as well
   esp_now_send(camKnown && camLinkOk() ? camMac : BCAST, (const uint8_t *)&s, sizeof(s));
@@ -530,6 +537,7 @@ void wifiStart(uint32_t ms, bool fallback) {
   wifiUntil = millis() + ms;
   wifiFallback = fallback;
   if (wifiMode) return;
+  if (fallback) fallbacks++;
   Serial.printf("Joining WiFi for OTA (%s)\n", fallback ? "camera not answering" : "requested");
   wifiMode = true;
   otaStarted = false;
@@ -569,7 +577,7 @@ void maintainLink() {
   // camera silent for 5 min (or never seen since boot): stay reachable for an update
   if (now - lastCtrlMs >= GG_FALLBACK_WIFI_MS && now >= GG_FALLBACK_WIFI_MS) { wifiStart(0, true); return; }
   // camera silent: the router (and with it the camera) may have changed channel
-  if (!camLinkOk() && now - lastScanMs >= 20000) findChannel();
+  if (!camLinkOk() && now - lastScanMs >= 20000) { rescans++; findChannel(); }
 }
 
 // ---------------- commands from the camera ----------------
@@ -872,6 +880,7 @@ void setup() {
   delay(200);
   Serial.println("\n=== Green Guardian sensor ===");
   ggRestartCauseLoad();
+  ggOtaBegin();
   Serial.printf("Reset reason: %s %s\n", resetReasonText(), ggLastCause);
   if (bcMagic == BC_MAGIC && esp_reset_reason() != ESP_RST_POWERON) {
     lastStage = bcStage;
@@ -902,6 +911,15 @@ void setup() {
   delay(1500);
 
   loadSettings();
+  // an update the bootloader rolled back shows up once as restart cause (dashboard, Telegram)
+  if (const esp_partition_t *bad = esp_ota_get_last_invalid_partition()) {
+    prefs.begin("guardian", false);
+    if (prefs.getUInt("rbSeen", 0) != bad->address) {
+      strlcpy(ggLastCause, "update rolled back", sizeof(ggLastCause));
+      prefs.putUInt("rbSeen", bad->address);
+    }
+    prefs.end();
+  }
   setenv("TZ", TZ_INFO, 1);
   tzset();
 
@@ -980,7 +998,12 @@ void loop() {
   }
 
   stage(15);
-  if (now - tLink >= 1000) { tLink = now; maintainLink(); }
+  if (now - tLink >= 1000) {
+    tLink = now;
+    maintainLink();
+    // a new firmware confirms itself once it talks to the camera (or is in WiFi for an update)
+    ggOtaCheck(now > 30000 && (camLinkOk() || (wifiMode && WiFi.status() == WL_CONNECTED)));
+  }
   stage(21);
   if (now - tHeap >= 60000) { tHeap = now; checkHeap(); }
   stage(22);
