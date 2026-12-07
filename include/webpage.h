@@ -95,7 +95,7 @@ footer{text-align:center;color:var(--mut);font-size:.8rem;margin:22px 0 6px}
   <button class="alt" onclick="camLoad(true)">🔄 New picture</button>
   <button class="alt" onclick="camSend()">📨 Send to Telegram</button>
   <button class="alt" onclick="camOpen('/sd')">💾 SD card photos</button>
-  <button class="alt" onclick="camOpen('/')">⚙️ Picture tuning</button>
+  <button class="alt" onclick="camOpen('/cam')">⚙️ Picture tuning</button>
   </div>
  </div>
 
@@ -139,11 +139,24 @@ footer{text-align:center;color:var(--mut);font-size:.8rem;margin:22px 0 6px}
   <div class="kv"><span>Dew point</span><span id="dew">--</span></div>
   <div class="kv"><span>Heat index</span><span id="hix">--</span></div>
   <div class="kv"><span>VPD stage</span><span id="vstage">--</span></div>
-  <div class="kv"><span>WiFi signal</span><span id="rssi">--</span></div>
+  <div class="kv"><span>WiFi signal (camera)</span><span id="rssi">--</span></div>
   <div class="kv"><span>IP</span><span id="ip">--</span></div>
   <div class="kv"><span>Uptime</span><span id="up">--</span></div>
-  <div class="kv"><span>Free heap (min / largest block)</span><span id="heap">--</span></div>
+  <div class="kv"><span>Camera free heap (min / largest block)</span><span id="heap">--</span></div>
   <div class="kv"><span>DHT22 read errors</span><span id="derr">--</span></div>
+ </div>
+
+ <div class="card">
+  <h2>📡 Sensor ESP (ESP-NOW)</h2>
+  <div class="kv"><span>Link</span><span id="sLink">--</span></div>
+  <div class="kv"><span>Packets delivered / lost</span><span id="sTx">--</span></div>
+  <div class="kv"><span>Channel</span><span id="sCh">--</span></div>
+  <div class="kv"><span>Uptime / last reset</span><span id="sUp">--</span></div>
+  <div class="kv"><span>Free heap</span><span id="sHeap">--</span></div>
+  <div class="btns">
+  <button class="alt" onclick="post('/api/sensor-ota?min=10','The sensor joins the WiFi for 10 minutes so it can be updated (greenguardian-sensor.local). Continue?')">⬆️ Sensor update mode</button>
+  <button class="alt" onclick="post('/api/sensor-restart','Restart the sensor ESP?')">🔁 Restart sensor</button>
+  </div>
  </div>
 </div>
 <footer>🌿 All values are 10-second averages &middot; Grow responsibly &middot; Green Guardian 🌿</footer>
@@ -197,10 +210,17 @@ function render(){
  $('tg').textContent=d.telegram?'✅ connected':'⚠️ not configured';
  $('dew').textContent=f(d.dewPoint)+' °C';$('hix').textContent=f(d.heatIndex)+' °C';$('vstage').textContent=short(d.vpdStage);
  $('rssi').textContent=d.rssi?d.rssi+' dBm':'--';$('ip').textContent=d.ip;$('up').textContent=upt(d.uptime);$('heap').textContent=Math.round(d.freeHeap/1024)+' kB ('+Math.round(d.minHeap/1024)+' / '+Math.round(d.maxAlloc/1024)+')';$('derr').textContent=d.dhtErrors;
+ const s=d.sensor||{};
+ $('sLink').textContent=s.online?'🟢 online'+(s.wifi?' · in WiFi'+(s.ip?' '+s.ip:''):''):(s.seenAgo>=0?'🔴 offline · last seen '+upt(s.seenAgo)+' ago':'🔴 never seen since camera start');
+ $('sTx').textContent=s.txOk!=null?s.txOk+' / '+s.txFail+(s.txOk+s.txFail?' ('+(100*s.txFail/(s.txOk+s.txFail)).toFixed(1)+' % lost)':''):'--';
+ $('sCh').textContent=s.channel!=null?s.channel+' (camera WiFi: '+d.channel+')':'--';
+ $('sUp').textContent=s.uptime!=null?upt(s.uptime)+' · '+s.resetReason:'--';
+ $('sHeap').textContent=s.freeHeap!=null?Math.round(s.freeHeap/1024)+' kB (min '+Math.round(s.minHeap/1024)+')':'--';
  $('clock').textContent=d.now?new Date(d.now*1000).toLocaleTimeString():'no time sync';
  camRender();
  const b=$('banner');
- if(d.warmingUp){b.className='banner';b.textContent='⏳ Warming up sensors (10 s average)...';}
+ if(d.sensor&&!d.sensor.online){b.className='banner dry';b.textContent='📡 Sensor ESP not reachable (ESP-NOW) – no current values';}
+ else if(d.warmingUp){b.className='banner';b.textContent='⏳ Warming up sensors (10 s average)...';}
  else if(d.moisture!=null&&d.moisture<th){b.className='banner dry';b.textContent=`🥵 Your girls are thirsty! Soil at ${d.moisture}% – time to water 💧`;}
  else if(!d.dhtOk){b.className='banner dry';b.textContent='⚠️ DHT22 not responding – check wiring on GPIO 32';}
  else{b.className='banner';b.textContent='🌿 All good – plants are happy & hydrated. Stay green!';}

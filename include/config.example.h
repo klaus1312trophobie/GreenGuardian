@@ -39,7 +39,6 @@
 // --- Tent camera (optional second board: ESP32-CAM, firmware in cam/) ---
 // Uses the WiFi, Telegram and OTA settings above. Defaults are in cam_link.h;
 // uncomment a line to change it (then re-flash both boards).
-//#define CAM_HOSTNAME           "greenguardian-cam"  // -> http://greenguardian-cam.local
 //#define CAM_PHOTO_HOUR         13    // daily Telegram photo, -1 = off
 //#define CAM_SNAPSHOT_MAX_AGE_S 600   // dashboard picture refresh interval in seconds
 //#define CAM_JPEG_QUALITY       8     // 0-63, lower = better quality

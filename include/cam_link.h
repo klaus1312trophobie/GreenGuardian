@@ -1,24 +1,11 @@
 #pragma once
 // =============================================================================
-//  Green Guardian – link between the sensor ESP32 (src/) and the tent camera
-//  (cam/). Both firmwares include this file. Every value can be overridden in
-//  config.h (see config.example.h).
+//  Green Guardian – tent camera settings (cam/). Every value can be overridden
+//  in config.h (see config.example.h).
 // =============================================================================
 
-#ifndef CAM_HOSTNAME
-#define CAM_HOSTNAME           "greenguardian-cam"   // -> http://greenguardian-cam.local
-#endif
-
-// The camera broadcasts a small UDP heartbeat; the sensor ESP32 learns the
-// camera's IP from it. No fixed IPs and no name lookups needed.
-#ifndef CAM_LINK_PORT
-#define CAM_LINK_PORT          4210
-#endif
-#ifndef CAM_HEARTBEAT_S
-#define CAM_HEARTBEAT_S        20
-#endif
-#define CAM_LINK_MAGIC         "GGCAM1"
-#define CAM_OFFLINE_AFTER_S    (CAM_HEARTBEAT_S * 4)  // no heartbeat for this long = offline
+// The camera now is the hub (WiFi, dashboard, Telegram) and answers as
+// http://<HOSTNAME>.local; the sensor talks to it via ESP-NOW (gg_now.h).
 
 // --- Camera behaviour ---
 #ifndef CAM_PHOTO_HOUR

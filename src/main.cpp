@@ -1,13 +1,17 @@
 // =============================================================================
-//  Green Guardian – Cannabis grow monitor for ESP32
-//  DHT22 (temp/humidity) + capacitive soil moisture sensor + 0.96" SSD1306 OLED
-//  Web dashboard, Telegram bot, 10 s rolling averages, min/max, 24 h history
-//  Optional tent camera (second ESP32-CAM, firmware in cam/) shown in the dashboard
+//  Green Guardian – sensor ESP32 (measuring head + OLED)
+//  DHT22 (temp/humidity) + capacitive soil moisture sensor + 0.96" SSD1306 OLED.
+//  Sends its readings every 2 s via ESP-NOW to the tent camera (cam/), which runs
+//  WiFi, the web dashboard, the 24 h history, alerts and the Telegram bot.
+//
+//  This ESP32 only joins WiFi for updates: on request from the dashboard
+//  ("sensor update mode", OTA as greenguardian-sensor.local) or by itself when the
+//  camera has not answered for 5 minutes.
 // =============================================================================
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WiFiUdp.h>
-#include <WebServer.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
 #include <esp_system.h>
@@ -15,45 +19,33 @@
 #include <esp_adc_cal.h>
 #include <esp_attr.h>
 #include <esp_core_dump.h>
-#include <esp_spi_flash.h>
 #include <hal/cpu_hal.h>
 #include <soc/gpio_struct.h>
-#include <lwip/sockets.h>
-#include <errno.h>
-#include <WiFiClientSecure.h>
-#include <UniversalTelegramBot.h>
-#include <ArduinoJson.h>
 #include <Preferences.h>
-#include <LittleFS.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <DHT.h>
+#include <sys/time.h>
 #include <time.h>
 #include <algorithm>
 
 #include "config.h"
-#include "cam_link.h"
-#include "webpage.h"
+#include "gg_now.h"
+
+#ifndef SENSOR_HOSTNAME
+#define SENSOR_HOSTNAME "greenguardian-sensor"   // OTA address while in WiFi
+#endif
 
 // ----------------------------------------------------------------------------
 //  Hardware / services
 // ----------------------------------------------------------------------------
-DHT dht(PIN_DHT, DHT22);
 Adafruit_SSD1306 oled(128, 64, &Wire, -1);
-WebServer server(80);
-const char *resetReasonText();
-WiFiClientSecure tgClient;
-UniversalTelegramBot bot(TELEGRAM_BOT_TOKEN, tgClient);
 Preferences prefs;
-
 bool oledOk = false;
-bool apActive = false;
-bool bootMsgSent = false;
 
 // ----------------------------------------------------------------------------
 //  Crash diagnostics: which part of loop() was running when the chip reset. Kept in RTC
-//  memory, which survives a watchdog / crash reset (not a power cut). Shown in /data.
+//  memory, which survives a watchdog / crash reset (not a power cut). Sent to the camera.
 // ----------------------------------------------------------------------------
 RTC_NOINIT_ATTR uint32_t bcMagic, bcStage, bcUptime;
 constexpr uint32_t BC_MAGIC = 0x42435331;
@@ -97,7 +89,8 @@ float avgTemp = NAN, avgHum = NAN, avgRaw = NAN;
 int soilPct = -1;
 
 // ----------------------------------------------------------------------------
-//  Settings (persisted)
+//  Settings (persisted). The sensor owns everything the OLED needs: soil calibration,
+//  water threshold and min/max. The camera changes them with ESP-NOW commands.
 // ----------------------------------------------------------------------------
 // Soil calibration in millivolts (analogReadMilliVolts, eFuse-corrected). Older firmware
 // stored raw ADC counts under "dry"/"wet"; those keys are left untouched and converted
@@ -105,101 +98,51 @@ int soilPct = -1;
 int dryRaw = DEFAULT_DRY_RAW;   // mV
 int wetRaw = DEFAULT_WET_RAW;   // mV
 int alertThreshold = DEFAULT_ALERT_THRESHOLD;
-int reportHour = DEFAULT_REPORT_HOUR;   // -1 = daily report off
-time_t lastWatered = 0;
-int lastReportKey = 0;                  // year*1000 + yday of last daily report
+// settings of the old all-in-one firmware, handed to the camera once (it owns them now)
+int8_t legacyReportHour = -2;
+uint32_t legacyWatered = 0;
+int32_t legacyReportKey = 0;
 
-// ----------------------------------------------------------------------------
-//  24 h history: one point every 5 minutes
-// ----------------------------------------------------------------------------
-constexpr uint32_t HEAP_MIN_FREE = 25000;   // restart below this many free bytes
-constexpr uint32_t HEAP_MIN_BLOCK = 12000;  // ...or if the largest free block shrinks below this
-constexpr int HIST_N = 288;
-constexpr uint32_t HIST_INTERVAL_MS = 5UL * 60UL * 1000UL;
-constexpr int16_t NO_VAL = INT16_MIN;
+int countsToMv(int counts);
 
-struct HistPoint { uint32_t t; int16_t soil; int16_t temp10; int16_t hum10; };
-HistPoint hist[HIST_N];
-int histHead = 0, histCount = 0;
-
-// ----------------------------------------------------------------------------
-//  Alert state
-// ----------------------------------------------------------------------------
-bool dryAlertActive = false;
-uint32_t dryAlertLastMs = 0;
-constexpr uint32_t DRY_REMINDER_MS = 6UL * 3600UL * 1000UL;  // remind every 6 h
-bool hotAlertActive = false, coldAlertActive = false;
-
-// Watering detection: soil % every 30 s over the last 3 minutes
-int waterWindow[6];
-int waterWindowIdx = 0, waterWindowCount = 0;
-
-// ----------------------------------------------------------------------------
-//  Tent camera link (cam/): the camera broadcasts a UDP heartbeat, we remember
-//  where it is and what it last did. The browser loads the picture directly
-//  from the camera, so no image data passes through this ESP32.
-// ----------------------------------------------------------------------------
-WiFiUDP camUdp;
-struct CamLink {
-  IPAddress ip;
-  bool known = false;        // a camera has been seen at some point (IP is kept in flash)
-  uint32_t seenMs = 0;       // millis() of the last heartbeat, 0 = not seen since boot
-  int rssi = 0;
-  uint32_t shot = 0, bytes = 0, lastTg = 0, uptime = 0;
-  int w = 0, h = 0, refresh = CAM_SNAPSHOT_MAX_AGE_S, photoHour = CAM_PHOTO_HOUR;
-  bool sd = false, sensorOk = false;
-} cam;
-
-bool camOnline() { return cam.seenMs && millis() - cam.seenMs < CAM_OFFLINE_AFTER_S * 1000UL; }
-
-void pollCamLink() {
-  int len = camUdp.parsePacket();
-  if (len <= 0) return;
-  char buf[300];
-  int n = camUdp.read(buf, sizeof(buf) - 1);
-  IPAddress from = camUdp.remoteIP();
-  camUdp.flush();
-  if (n <= 0) return;
-  buf[n] = 0;
-  JsonDocument doc;
-  if (deserializeJson(doc, buf) || doc["m"] != CAM_LINK_MAGIC) return;
-  if (!cam.known || cam.ip != from) {          // remember the camera across restarts
-    prefs.begin("guardian", false);
-    prefs.putUInt("camIp", (uint32_t)from);
-    prefs.end();
-  }
-  cam.ip = from;
-  cam.known = true;
-  cam.seenMs = millis() ? millis() : 1;
-  cam.rssi = doc["rssi"] | 0;
-  cam.uptime = doc["up"] | 0;
-  cam.shot = doc["shot"] | 0;
-  cam.bytes = doc["bytes"] | 0;
-  cam.w = doc["w"] | 0;
-  cam.h = doc["h"] | 0;
-  cam.refresh = doc["refresh"] | CAM_SNAPSHOT_MAX_AGE_S;
-  cam.photoHour = doc["hour"] | CAM_PHOTO_HOUR;
-  cam.lastTg = doc["tg"] | 0;
-  cam.sd = doc["sd"] | false;
-  cam.sensorOk = doc["ok"] | false;
+void loadSettings() {
+  prefs.begin("guardian", true);
+  dryRaw = prefs.isKey("dryMv") ? prefs.getInt("dryMv") : countsToMv(prefs.getInt("dry", DEFAULT_DRY_RAW));
+  wetRaw = prefs.isKey("wetMv") ? prefs.getInt("wetMv") : countsToMv(prefs.getInt("wet", DEFAULT_WET_RAW));
+  alertThreshold = prefs.getInt("thresh", DEFAULT_ALERT_THRESHOLD);
+  if (prefs.isKey("repHour")) legacyReportHour = prefs.getInt("repHour");
+  legacyWatered = prefs.getULong("watered", 0);
+  legacyReportKey = prefs.getInt("repKey", 0);
+  mmTemp.lo = prefs.getFloat("tLo", NAN); mmTemp.hi = prefs.getFloat("tHi", NAN);
+  mmHum.lo  = prefs.getFloat("hLo", NAN); mmHum.hi  = prefs.getFloat("hHi", NAN);
+  mmSoil.lo = prefs.getFloat("sLo", NAN); mmSoil.hi = prefs.getFloat("sHi", NAN);
+  mmSince = prefs.getULong("mmSince", 0);
+  prefs.end();
 }
 
-// Asks the camera to take a picture and send it to Telegram itself (it answers at once
-// and does the work afterwards, so this never blocks for long).
-bool camRequestPhoto() {
-  if (!camOnline()) return false;
-  uint32_t prev = bcStage;
-  stage(50);
-  WiFiClient c;
-  if (!c.connect(cam.ip, 80, 1500)) { stage(prev); return false; }
-  stage(51);
-  c.print("POST /api/telegram-photo HTTP/1.1\r\nHost: " CAM_HOSTNAME "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-  c.setTimeout(3);                       // seconds
-  String status = c.readStringUntil('\n');
-  c.stop();
-  stage(prev);
-  return status.indexOf(" 200") > 0;
+void saveSettings() {
+  prefs.begin("guardian", false);
+  prefs.putInt("dryMv", dryRaw);
+  prefs.putInt("wetMv", wetRaw);
+  prefs.putInt("thresh", alertThreshold);
+  prefs.end();
 }
+
+void saveMinMax() {
+  prefs.begin("guardian", false);
+  prefs.putFloat("tLo", mmTemp.lo); prefs.putFloat("tHi", mmTemp.hi);
+  prefs.putFloat("hLo", mmHum.lo);  prefs.putFloat("hHi", mmHum.hi);
+  prefs.putFloat("sLo", mmSoil.lo); prefs.putFloat("sHi", mmSoil.hi);
+  prefs.putULong("mmSince", mmSince);
+  prefs.end();
+}
+
+// everything that should survive a restart but isn't saved on every change
+void persistAll() { saveMinMax(); }
+
+// Loop watchdog: reboots if loop() hangs.
+constexpr uint32_t WDT_TIMEOUT_S = 90;
+void feedWdt() { esp_task_wdt_reset(); }
 
 // ----------------------------------------------------------------------------
 //  Helpers
@@ -209,15 +152,6 @@ bool timeValid() { return time(nullptr) > 1700000000; }
 String fmt(float v, int dec, const char *unit = "") {
   if (isnan(v)) return "--";
   return String(v, dec) + unit;
-}
-
-String timeAgo(time_t t) {
-  if (t == 0 || !timeValid()) return "never";
-  long s = time(nullptr) - t;
-  if (s < 0) s = 0;
-  if (s < 3600) return String(s / 60) + " min ago";
-  if (s < 86400) return String(s / 3600) + " h ago";
-  return String(s / 86400) + " d " + String((s % 86400) / 3600) + " h ago";
 }
 
 int rawToPct(float raw) {
@@ -261,11 +195,6 @@ float calcDewPoint(float t, float rh) {
   return b * g / (a - g);
 }
 
-float calcHeatIndex(float t, float rh) {
-  if (isnan(t) || isnan(rh)) return NAN;
-  return dht.computeHeatIndex(t, rh, false);
-}
-
 const char *vpdStage(float v) {
   if (isnan(v)) return "--";
   if (v < 0.4f) return "too low - mold risk";
@@ -275,181 +204,6 @@ const char *vpdStage(float v) {
   return "too high - plants stressed";
 }
 
-// ----------------------------------------------------------------------------
-//  Persistence
-// ----------------------------------------------------------------------------
-void loadSettings() {
-  prefs.begin("guardian", true);
-  dryRaw = prefs.isKey("dryMv") ? prefs.getInt("dryMv") : countsToMv(prefs.getInt("dry", DEFAULT_DRY_RAW));
-  wetRaw = prefs.isKey("wetMv") ? prefs.getInt("wetMv") : countsToMv(prefs.getInt("wet", DEFAULT_WET_RAW));
-  alertThreshold = prefs.getInt("thresh", DEFAULT_ALERT_THRESHOLD);
-  reportHour = prefs.getInt("repHour", DEFAULT_REPORT_HOUR);
-  lastWatered = prefs.getULong("watered", 0);
-  lastReportKey = prefs.getInt("repKey", 0);
-  mmTemp.lo = prefs.getFloat("tLo", NAN); mmTemp.hi = prefs.getFloat("tHi", NAN);
-  mmHum.lo  = prefs.getFloat("hLo", NAN); mmHum.hi  = prefs.getFloat("hHi", NAN);
-  mmSoil.lo = prefs.getFloat("sLo", NAN); mmSoil.hi = prefs.getFloat("sHi", NAN);
-  mmSince = prefs.getULong("mmSince", 0);
-  uint32_t camIp = prefs.getUInt("camIp", 0);
-  prefs.end();
-  if (camIp) { cam.ip = IPAddress(camIp); cam.known = true; }
-}
-
-void saveSettings() {
-  prefs.begin("guardian", false);
-  prefs.putInt("dryMv", dryRaw);
-  prefs.putInt("wetMv", wetRaw);
-  prefs.putInt("thresh", alertThreshold);
-  prefs.putInt("repHour", reportHour);
-  prefs.putULong("watered", lastWatered);
-  prefs.putInt("repKey", lastReportKey);
-  prefs.end();
-}
-
-void saveMinMax() {
-  prefs.begin("guardian", false);
-  prefs.putFloat("tLo", mmTemp.lo); prefs.putFloat("tHi", mmTemp.hi);
-  prefs.putFloat("hLo", mmHum.lo);  prefs.putFloat("hHi", mmHum.hi);
-  prefs.putFloat("sLo", mmSoil.lo); prefs.putFloat("sHi", mmSoil.hi);
-  prefs.putULong("mmSince", mmSince);
-  prefs.end();
-}
-
-// ----------------------------------------------------------------------------
-//  Telegram
-// ----------------------------------------------------------------------------
-bool tgEnabled() { return strlen(TELEGRAM_BOT_TOKEN) > 10 && strlen(TELEGRAM_CHAT_ID) > 0; }
-
-// Loop watchdog: a TLS call to Telegram can take a while (DNS 15 s + connect + handshake),
-// so the timeout is generous; it only fires if the loop is really stuck.
-constexpr uint32_t WDT_TIMEOUT_S = 90;
-void feedWdt() { esp_task_wdt_reset(); }
-
-// Internet outage (WiFi up, Telegram unreachable): back off instead of blocking the loop
-// with a full connect timeout every 8 s.
-uint8_t tgFailures = 0;
-uint32_t tgRetryAt = 0;
-bool tgBackingOff() { return tgFailures >= 2 && (int32_t)(millis() - tgRetryAt) < 0; }
-void tgResult(bool ok) {
-  if (ok) { tgFailures = 0; return; }
-  if (tgFailures < 10) tgFailures++;
-  uint32_t wait = min<uint32_t>(8000UL << min<uint8_t>(tgFailures, 5), 180000UL);  // 16 / 32 / 64 / 128 / 180 s
-  tgRetryAt = millis() + wait;
-}
-
-// Single-shot send: bot.sendMessage() re-POSTs for up to 8 s when the reply is slow
-// (weak WiFi), which delivered the same message 2-3 times.
-bool tgSendTo(const String &chatId, const String &msg, const char *parseMode = "HTML") {
-  feedWdt();
-  JsonDocument doc;
-  JsonObject payload = doc.to<JsonObject>();
-  payload["chat_id"] = chatId;
-  payload["text"] = msg;
-  if (strlen(parseMode)) payload["parse_mode"] = parseMode;
-  uint32_t prev = bcStage;
-  stage(40);
-  String response = bot.sendPostToTelegram(bot.buildCommand("sendMessage"), payload);
-  stage(41);
-  tgClient.stop();
-  stage(prev);
-  feedWdt();
-  bool ok = bot.checkForOkResponse(response);
-  tgResult(ok || response.length() > 0);   // any answer means the internet works
-  return ok;
-}
-
-// Returns the real result (Telegram confirmed delivery); used by the dashboard test button.
-bool tgSendChecked(const String &msg) {
-  if (!tgEnabled() || WiFi.status() != WL_CONNECTED) return false;
-  return tgSendTo(TELEGRAM_CHAT_ID, msg);
-}
-
-// Fire-and-forget for alerts/reports: never retry, a lost reply usually still means delivered.
-// Returns false only if nothing was attempted (no WiFi / internet known down), so alerts retry later.
-bool tgSend(const String &msg) {
-  if (!tgEnabled() || WiFi.status() != WL_CONNECTED || tgBackingOff()) return false;
-  tgSendTo(TELEGRAM_CHAT_ID, msg);
-  return true;
-}
-
-String statusReport(const char *title) {
-  float vpd = calcVpd(avgTemp, avgHum);
-  String s = "🌿 <b>" + String(title) + "</b>\n\n";
-  s += "💧 Soil moisture: <b>" + (soilPct < 0 ? String("--") : String(soilPct) + " %") + "</b>\n";
-  s += "🌡️ Temperature: <b>" + fmt(avgTemp, 1, " °C") + "</b>\n";
-  s += "💨 Air humidity: <b>" + fmt(avgHum, 1, " %") + "</b>\n";
-  s += "🍃 VPD: <b>" + fmt(vpd, 2, " kPa") + "</b> (" + vpdStage(vpd) + ")\n";
-  s += "❄️ Dew point: " + fmt(calcDewPoint(avgTemp, avgHum), 1, " °C") + "\n\n";
-  s += "📈 <b>Min / Max</b>\n";
-  s += "  Soil: " + fmt(mmSoil.lo, 0, "%") + " / " + fmt(mmSoil.hi, 0, "%") + "\n";
-  s += "  Temp: " + fmt(mmTemp.lo, 1, "°C") + " / " + fmt(mmTemp.hi, 1, "°C") + "\n";
-  s += "  Hum:  " + fmt(mmHum.lo, 1, "%") + " / " + fmt(mmHum.hi, 1, "%") + "\n\n";
-  s += "🚿 Last watered: " + timeAgo(lastWatered) + "\n";
-  if (soilPct >= 0 && soilPct < alertThreshold) s += "\n⚠️ <b>Your girls are thirsty – time to water!</b>";
-  else s += "\n✅ Plants are happy. Stay green! 🌱";
-  return s;
-}
-
-void markWatered(bool notify) {
-  if (timeValid()) lastWatered = time(nullptr);
-  dryAlertActive = false;
-  saveSettings();
-  if (notify) tgSend("🚿 Watering detected – soil now at <b>" + String(soilPct) + " %</b>. Thanks for taking care of the girls! 💚");
-}
-
-void pollTelegram() {
-  if (!tgEnabled() || WiFi.status() != WL_CONNECTED || tgBackingOff()) return;
-  feedWdt();
-  // getUpdates() returns 0 on errors too, so connect here first to know if Telegram is
-  // reachable at all (the library reuses an open connection).
-  stage(30);
-  bool reachable = tgClient.connected() || tgClient.connect("api.telegram.org", 443);
-  tgResult(reachable);
-  if (!reachable) { stage(34); tgClient.stop(); feedWdt(); return; }
-  stage(31);
-  int n = bot.getUpdates(bot.last_message_received + 1);
-  for (int round = 0; n; round++) {
-    feedWdt();
-    stage(32);
-    for (int i = 0; i < n; i++) {
-      telegramMessage &m = bot.messages[i];
-      if (m.chat_id != TELEGRAM_CHAT_ID) {
-        tgSendTo(m.chat_id, "🚫 This is a private grow. Your chat ID is: " + m.chat_id, "");
-        continue;
-      }
-      String cmd = m.text;
-      cmd.trim();
-      if (cmd.startsWith("/status")) {
-        tgSend(statusReport("Grow Status"));
-      } else if (cmd.startsWith("/watered")) {
-        markWatered(false);
-        tgSend("🚿 Watering logged. 💚");
-      } else if (cmd.startsWith("/photo")) {
-        // on success the camera sends the picture itself - no extra message needed
-        if (!camRequestPhoto()) tgSend("📷 The tent camera is offline.");
-      } else {
-        String help = "🌿 <b>Green Guardian</b>\n\n"
-                      "/status – current values\n"
-                      "/watered – log a watering\n"
-                      "/photo – picture from the tent camera\n"
-                      "/help – this message\n\n"
-                      "Dashboard: http://" + WiFi.localIP().toString() + "  or  http://" HOSTNAME ".local";
-        tgSend(help);
-      }
-    }
-    // bounded: never get stuck in here. Only fetch more if they will be handled too,
-    // getUpdates() already marks them as read.
-    stage(33);
-    n = round < 4 ? bot.getUpdates(bot.last_message_received + 1) : 0;
-  }
-  stage(34);
-  tgClient.stop();   // frees ~40 KB of TLS buffers until the next poll
-  feedWdt();
-}
-
-// ----------------------------------------------------------------------------
-//  Sensors
-// ----------------------------------------------------------------------------
 // 32 reads in mV spread over ~6 ms, sorted; the 8 lowest and 8 highest are dropped and the
 // middle half is averaged (robust against ADC noise and WiFi TX ripple on the supply).
 // GPIO34 is on ADC1, so WiFi does not block or corrupt the reading (that only hits ADC2).
@@ -644,114 +398,257 @@ void sampleSensors() {
   }
 }
 
-void recordHistory() {
-  HistPoint &p = hist[histHead];
-  p.t = timeValid() ? (uint32_t)time(nullptr) : 0;
-  p.soil = soilPct >= 0 ? soilPct : NO_VAL;
-  p.temp10 = isnan(avgTemp) ? NO_VAL : (int16_t)lroundf(avgTemp * 10);
-  p.hum10 = isnan(avgHum) ? NO_VAL : (int16_t)lroundf(avgHum * 10);
-  histHead = (histHead + 1) % HIST_N;
-  if (histCount < HIST_N) histCount++;
+// ----------------------------------------------------------------------------
+//  ESP-NOW link to the tent camera (see gg_now.h)
+// ----------------------------------------------------------------------------
+const uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+uint8_t camMac[6];
+bool camKnown = false;
+uint32_t lastCtrlMs = 0;            // millis() of the last answer from the camera, 0 = none yet
+bool camWifi = false;               // camera reports WiFi up
+
+portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+GgCtrl rxCtrl;
+uint8_t rxMac[6];
+volatile bool rxNew = false;
+
+volatile uint32_t txOk = 0, txFail = 0;
+uint32_t seq = 0;
+uint8_t channel = 1;
+uint32_t lastScanMs = 0;
+
+uint8_t lastCmdId = 0, ackId = 0, ackResult = 0;
+int16_t ackValue = 0;
+bool sendNow = false;               // answer a command right away
+uint32_t restartAt = 0;
+
+// WiFi (OTA) mode
+bool wifiMode = false, wifiFallback = false, otaStarted = false;
+uint32_t wifiUntil = 0, wifiTryMs = 0;
+
+bool camLinkOk() { return lastCtrlMs && millis() - lastCtrlMs < GG_CAM_LOST_MS; }
+
+// runs in the WiFi task: only copy, the loop does the work
+void onNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
+  if (!ggValid(data, len, GG_CTRL, sizeof(GgCtrl))) return;
+  portENTER_CRITICAL(&rxMux);
+  memcpy(&rxCtrl, data, sizeof(rxCtrl));
+  memcpy(rxMac, mac, 6);
+  rxNew = true;
+  portEXIT_CRITICAL(&rxMux);
 }
 
-// 24 h history survives restarts / power cuts: saved to the flash file system every 15 min
-// (and before planned restarts), written to a temp file first so a power cut can't corrupt it.
-constexpr uint32_t HIST_MAGIC = 0x47474831;   // "GGH1"
-bool fsOk = false;
-
-void saveHistory() {
-  if (!fsOk) return;
-  File f = LittleFS.open("/hist.tmp", "w");
-  if (!f) return;
-  uint32_t hdr[3] = {HIST_MAGIC, (uint32_t)histHead, (uint32_t)histCount};
-  bool ok = f.write((const uint8_t *)hdr, sizeof(hdr)) == sizeof(hdr) &&
-            f.write((const uint8_t *)hist, sizeof(hist)) == sizeof(hist);
-  f.close();
-  if (ok) LittleFS.rename("/hist.tmp", "/hist.bin");   // replaces the old file atomically
+void onNowSent(const uint8_t *mac, esp_now_send_status_t st) {
+  if (memcmp(mac, BCAST, 6) == 0) return;    // broadcasts are never acknowledged
+  if (st == ESP_NOW_SEND_SUCCESS) txOk++; else txFail++;
 }
 
-void loadHistory() {
-  if (!fsOk) return;
-  const char *path = LittleFS.exists("/hist.bin") ? "/hist.bin" : "/hist.tmp";
-  File f = LittleFS.open(path, "r");
-  if (!f) return;
-  uint32_t hdr[3];
-  if (f.size() == sizeof(hdr) + sizeof(hist) && f.read((uint8_t *)hdr, sizeof(hdr)) == sizeof(hdr) &&
-      hdr[0] == HIST_MAGIC && hdr[1] < (uint32_t)HIST_N && hdr[2] <= (uint32_t)HIST_N &&
-      f.read((uint8_t *)hist, sizeof(hist)) == sizeof(hist)) {
-    histHead = hdr[1];
-    histCount = hdr[2];
-    Serial.printf("History restored: %d points\n", histCount);
-  } else {
-    histHead = histCount = 0;
-  }
-  f.close();
+void addPeer(const uint8_t *mac) {
+  if (esp_now_is_peer_exist(mac)) return;
+  esp_now_peer_info_t p = {};
+  memcpy(p.peer_addr, mac, 6);
+  p.channel = 0;                    // = whatever channel the radio is on
+  p.ifidx = WIFI_IF_STA;
+  p.encrypt = false;
+  esp_now_add_peer(&p);
 }
 
-// everything that should survive a restart but isn't saved on every change
-void persistAll() {
-  saveMinMax();
-  saveHistory();
+// The camera's WiFi decides the channel. Find the router's channel by scanning for our SSID;
+// if it is not visible, step through the channels until the camera answers.
+void findChannel() {
+  uint32_t prev = bcStage;
+  stage(70);
+  int n = WiFi.scanNetworks(false, false, false, 120, 0, WIFI_SSID);
+  int best = -1, bestRssi = -1000;
+  for (int i = 0; i < n; i++)
+    if (WiFi.SSID(i) == WIFI_SSID && WiFi.RSSI(i) > bestRssi) { bestRssi = WiFi.RSSI(i); best = WiFi.channel(i); }
+  WiFi.scanDelete();
+  channel = best > 0 ? best : channel % 13 + 1;
+  esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+  lastScanMs = millis();
+  Serial.printf("ESP-NOW channel %u (%s)\n", channel, best > 0 ? "router found" : "sweeping");
+  stage(prev);
 }
 
-void checkWatering() {
-  if (soilPct < 0) return;
-  waterWindow[waterWindowIdx] = soilPct;
-  waterWindowIdx = (waterWindowIdx + 1) % 6;
-  if (waterWindowCount < 6) waterWindowCount++;
-  int lowest = 101;
-  for (int i = 0; i < waterWindowCount; i++) lowest = min(lowest, waterWindow[i]);
-  bool recentlyLogged = timeValid() && lastWatered && time(nullptr) - lastWatered < 1800;
-  if (soilPct - lowest >= 15 && !recentlyLogged) {
-    markWatered(true);
-    waterWindowCount = 0;
-  }
+inline int16_t to10(float v) { return isnan(v) ? GG_NO_VAL : (int16_t)lroundf(v * 10); }
+inline int16_t toInt(float v) { return isnan(v) ? GG_NO_VAL : (int16_t)lroundf(v); }
+
+void sendState() {
+  GgState s = {};
+  ggHeader(s.h, GG_STATE);
+  s.seq = ++seq;
+  s.uptime = millis() / 1000;
+  s.flags = (samples < AVG_N ? GG_F_WARMING_UP : 0) | (!isnan(avgTemp) ? GG_F_DHT_OK : 0) |
+            (wifiMode ? GG_F_WIFI : 0) | (darThisBoot ? GG_F_DAR_BOOT : 0) | (oledOk ? GG_F_OLED_OK : 0);
+  s.temp10 = to10(avgTemp);
+  s.hum10 = to10(avgHum);
+  s.soilPct = soilPct;
+  s.soilMv = isnan(avgRaw) ? 0 : (uint16_t)lroundf(avgRaw);
+  s.dryMv = dryRaw;
+  s.wetMv = wetRaw;
+  s.threshold = alertThreshold;
+  s.tLo10 = to10(mmTemp.lo); s.tHi10 = to10(mmTemp.hi);
+  s.hLo10 = to10(mmHum.lo);  s.hHi10 = to10(mmHum.hi);
+  s.sLo = toInt(mmSoil.lo);  s.sHi = toInt(mmSoil.hi);
+  s.mmSince = mmSince;
+  for (int i = 0; i < DHT_RESULTS && i < 6; i++) s.dhtCount[i] = dhtResultCount[i];
+  s.dhtErrors = dhtErrors;
+  s.dhtLastFail = dhtLastFail;
+  s.dhtLastFailAgo = dhtLastFailMs ? (millis() - dhtLastFailMs) / 1000 : 0;
+  s.dhtOkAgo = (millis() - dhtLastOkMs) / 1000;
+  s.dhtStreak = dhtFailStreak;
+  s.dhtRests = dhtRests;
+  s.darState = darState <= DAR_NO_HELP ? darState : 0;
+  s.darEpoch = darEpoch;
+  s.resetReason = (uint8_t)esp_reset_reason();
+  s.lastStage = lastStage;
+  s.lastUptime = lastUptime;
+  s.freeHeap = ESP.getFreeHeap();
+  s.minHeap = ESP.getMinFreeHeap();
+  s.maxAlloc = ESP.getMaxAllocHeap();
+  size_t cdAddr = 0, cdSize = 0;
+  s.coredump = esp_core_dump_image_get(&cdAddr, &cdSize) == ESP_OK ? cdSize : 0;
+  s.txOk = txOk;
+  s.txFail = txFail;
+  s.ip = wifiMode && WiFi.status() == WL_CONNECTED ? (uint32_t)WiFi.localIP() : 0;
+  s.channel = channel;
+  s.ackId = ackId;
+  s.ackResult = ackResult;
+  s.ackValue = ackValue;
+  s.legacyReportHour = legacyReportHour;
+  s.legacyWatered = legacyWatered;
+  s.legacyReportKey = legacyReportKey;
+  // unicast once the camera is known (gives a delivery report); broadcast while it is lost,
+  // so a replaced camera is found as well
+  esp_now_send(camKnown && camLinkOk() ? camMac : BCAST, (const uint8_t *)&s, sizeof(s));
 }
 
-void checkAlerts() {
-  if (samples < AVG_N) return;
+// ---------------- WiFi / OTA mode ----------------
+void wifiStart(uint32_t ms, bool fallback) {
+  wifiUntil = millis() + ms;
+  wifiFallback = fallback;
+  if (wifiMode) return;
+  Serial.printf("Joining WiFi for OTA (%s)\n", fallback ? "camera not answering" : "requested");
+  wifiMode = true;
+  otaStarted = false;
+  wifiTryMs = millis();
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+}
 
-  // --- soil moisture ---
-  if (soilPct >= 0) {
-    if (soilPct < alertThreshold) {
-      if (!dryAlertActive || millis() - dryAlertLastMs > DRY_REMINDER_MS) {
-        bool reminder = dryAlertActive;
-        if (tgSend(String(reminder ? "⏰ Reminder: " : "") +
-                   "🥵 <b>Water me!</b>\nSoil moisture dropped to <b>" + String(soilPct) +
-                   " %</b> (threshold " + String(alertThreshold) + " %).\nYour girls are thirsty 🌿💧")) {
-          dryAlertActive = true;
-          dryAlertLastMs = millis();
-        }
+void wifiStop() {
+  if (!wifiMode) return;
+  Serial.println("Leaving WiFi, ESP-NOW only");
+  if (otaStarted) ArduinoOTA.end();
+  otaStarted = false;
+  wifiMode = wifiFallback = false;
+  WiFi.disconnect(false, false);
+  esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+}
+
+void maintainLink() {
+  uint32_t now = millis();
+  if (wifiMode) {
+    if (WiFi.status() == WL_CONNECTED) {
+      channel = WiFi.channel();          // the router's channel = the camera's channel
+      if (!otaStarted) {
+        ArduinoOTA.begin();
+        otaStarted = true;
+        Serial.printf("OTA ready: %s.local / %s\n", SENSOR_HOSTNAME, WiFi.localIP().toString().c_str());
       }
-    } else if (soilPct >= alertThreshold + 5) {
-      dryAlertActive = false;
+    } else if (now - wifiTryMs >= 20000) {
+      wifiTryMs = now;
+      WiFi.disconnect(false, false);
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     }
+    bool camBack = wifiFallback && camLinkOk();
+    if (camBack || (!wifiFallback && (int32_t)(now - wifiUntil) >= 0)) wifiStop();
+    return;
   }
+  // camera silent for 5 min (or never seen since boot): stay reachable for an update
+  if (now - lastCtrlMs >= GG_FALLBACK_WIFI_MS && now >= GG_FALLBACK_WIFI_MS) { wifiStart(0, true); return; }
+  // camera silent: the router (and with it the camera) may have changed channel
+  if (!camLinkOk() && now - lastScanMs >= 20000) findChannel();
+}
 
-  // --- temperature ---
-  if (!isnan(avgTemp)) {
-    if (!hotAlertActive && avgTemp > TEMP_HIGH_ALERT) {
-      if (tgSend("🔥 <b>Too hot!</b> Temperature is " + fmt(avgTemp, 1, " °C") + ". Check ventilation.")) hotAlertActive = true;
-    } else if (hotAlertActive && avgTemp < TEMP_HIGH_ALERT - 1) hotAlertActive = false;
-
-    if (!coldAlertActive && avgTemp < TEMP_LOW_ALERT) {
-      if (tgSend("🥶 <b>Too cold!</b> Temperature is " + fmt(avgTemp, 1, " °C") + ".")) coldAlertActive = true;
-    } else if (coldAlertActive && avgTemp > TEMP_LOW_ALERT + 1) coldAlertActive = false;
+// ---------------- commands from the camera ----------------
+void runCommand(uint8_t cmd, int16_t arg) {
+  ackValue = 0;
+  switch (cmd) {
+    case GG_CMD_CAL_WET:
+    case GG_CMD_CAL_DRY: {
+      // calibrate on the 10 s mean (the EMA may still be catching up right after watering)
+      float ring = rawRing.avg();
+      if (samples < AVG_N || isnan(ring)) { ackResult = GG_RES_WARMING_UP; return; }
+      int raw = lroundf(ring);
+      ackValue = raw;
+      bool wet = cmd == GG_CMD_CAL_WET;
+      if (abs(raw - (wet ? dryRaw : wetRaw)) < 150) { ackResult = GG_RES_TOO_CLOSE; return; }
+      (wet ? wetRaw : dryRaw) = raw;
+      soilEma = avgRaw = ring;
+      saveSettings();
+      soilPct = rawToPct(avgRaw);
+      ackResult = GG_RES_OK;
+      return;
+    }
+    case GG_CMD_SET_THRESHOLD:
+      if (arg < 5 || arg > 95) { ackResult = GG_RES_BAD_ARG; return; }
+      alertThreshold = arg;
+      saveSettings();
+      ackResult = GG_RES_OK;
+      return;
+    case GG_CMD_RESET_MINMAX:
+      mmTemp.reset(); mmHum.reset(); mmSoil.reset();
+      mmSince = timeValid() ? time(nullptr) : 0;
+      saveMinMax();
+      ackResult = GG_RES_OK;
+      return;
+    case GG_CMD_OTA:
+      wifiStart(constrain((int)arg, 1, 60) * 60000UL, false);
+      ackResult = GG_RES_OK;
+      return;
+    case GG_CMD_RESTART:
+      persistAll();
+      restartAt = millis() + 500;      // send the answer first
+      ackResult = GG_RES_OK;
+      return;
+    default:
+      ackResult = GG_RES_UNKNOWN;
   }
 }
 
-void checkDailyReport() {
-  if (reportHour < 0 || !timeValid()) return;
-  time_t now = time(nullptr);
-  struct tm lt;
-  localtime_r(&now, &lt);
-  int key = (lt.tm_year + 1900) * 1000 + lt.tm_yday;
-  if (lt.tm_hour == reportHour && key != lastReportKey) {
-    if (tgSend(statusReport("Daily Grow Report"))) {
-      lastReportKey = key;
-      saveSettings();
-    }
+void handleCtrl() {
+  if (!rxNew) return;
+  GgCtrl c;
+  uint8_t mac[6];
+  portENTER_CRITICAL(&rxMux);
+  c = rxCtrl;
+  memcpy(mac, rxMac, 6);
+  rxNew = false;
+  portEXIT_CRITICAL(&rxMux);
+
+  if (!camKnown || memcmp(mac, camMac, 6) != 0) {
+    memcpy(camMac, mac, 6);
+    camKnown = true;
+    addPeer(camMac);
+    Serial.printf("Camera %02X:%02X:%02X:%02X:%02X:%02X on channel %u\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel);
   }
+  lastCtrlMs = millis() ? millis() : 1;
+  camWifi = c.camWifi;
+  if (c.epoch > 1700000000 && labs((long)time(nullptr) - (long)c.epoch) > 2) {   // the camera has NTP
+    struct timeval tv = {(time_t)c.epoch, 0};
+    settimeofday(&tv, nullptr);
+  }
+  if (c.cmdId && c.cmdId != lastCmdId) {
+    lastCmdId = c.cmdId;
+    runCommand(c.cmd, c.arg);
+    ackId = c.cmdId;
+    sendNow = true;
+  }
+}
+
+const char *linkLabel() {
+  if (wifiMode) return WiFi.status() == WL_CONNECTED ? "OTA" : "WiFi";
+  return camLinkOk() ? "LINK" : " -- ";
 }
 
 // ----------------------------------------------------------------------------
@@ -770,7 +667,7 @@ void header(const char *title) {
   oled.setCursor(0, 0);
   oled.print(title);
   oled.setCursor(104, 0);
-  oled.print(WiFi.status() == WL_CONNECTED ? "WiFi" : (apActive ? " AP " : " -- "));
+  oled.print(linkLabel());
   oled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
 }
 
@@ -951,228 +848,8 @@ void bootScreen(const String &line) {
 }
 
 // ----------------------------------------------------------------------------
-//  Web server
+//  Setup / loop
 // ----------------------------------------------------------------------------
-void putNum(JsonObject o, const char *k, float v, int dec) {
-  if (isnan(v)) o[k] = nullptr;
-  else o[k] = serialized(String(v, dec));
-}
-
-void handleData() {
-  JsonDocument doc;
-  JsonObject d = doc.to<JsonObject>();
-  // keys "moisture", "temp", "humidity" are used by the Android widget
-  if (soilPct >= 0) d["moisture"] = soilPct; else d["moisture"] = nullptr;
-  putNum(d, "temp", avgTemp, 1);
-  putNum(d, "humidity", avgHum, 1);
-  putNum(d, "soilRaw", avgRaw, 0);
-  float vpd = calcVpd(avgTemp, avgHum);
-  putNum(d, "vpd", vpd, 2);
-  d["vpdStage"] = vpdStage(vpd);
-  putNum(d, "dewPoint", calcDewPoint(avgTemp, avgHum), 1);
-  putNum(d, "heatIndex", calcHeatIndex(avgTemp, avgHum), 1);
-
-  JsonObject mm = d["minmax"].to<JsonObject>();
-  putNum(mm, "tempMin", mmTemp.lo, 1); putNum(mm, "tempMax", mmTemp.hi, 1);
-  putNum(mm, "humMin", mmHum.lo, 1);   putNum(mm, "humMax", mmHum.hi, 1);
-  putNum(mm, "soilMin", mmSoil.lo, 0); putNum(mm, "soilMax", mmSoil.hi, 0);
-  mm["since"] = (uint32_t)mmSince;
-
-  d["dryRaw"] = dryRaw;
-  d["wetRaw"] = wetRaw;
-  d["threshold"] = alertThreshold;
-  d["reportHour"] = reportHour;
-  d["lastWatered"] = (uint32_t)lastWatered;
-  d["now"] = timeValid() ? (uint32_t)time(nullptr) : 0;
-  d["uptime"] = millis() / 1000;
-  d["freeHeap"] = ESP.getFreeHeap();
-  d["minHeap"] = ESP.getMinFreeHeap();
-  d["maxAlloc"] = ESP.getMaxAllocHeap();
-  d["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
-  d["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
-  d["telegram"] = tgEnabled();
-  d["dhtOk"] = !isnan(avgTemp);
-  d["dhtErrors"] = dhtErrors;
-  JsonObject dd = d["dht"].to<JsonObject>();   // DHT22 diagnostics: reads per result, last failure
-  for (int i = 0; i < DHT_RESULTS; i++) dd[DHT_RESULT_TEXT[i]] = dhtResultCount[i];
-  dd["lastFail"] = dhtLastFail == DHT_OK ? "-" : DHT_RESULT_TEXT[dhtLastFail];
-  dd["lastFailAgo"] = dhtLastFailMs ? (millis() - dhtLastFailMs) / 1000 : 0;
-  dd["okAgo"] = (millis() - dhtLastOkMs) / 1000;
-  dd["streak"] = dhtFailStreak;
-  dd["rests"] = dhtRests;
-  dd["autoRestart"] = DAR_TEXT[darState <= DAR_NO_HELP ? darState : 0];
-  dd["autoRestartAt"] = darEpoch;
-  d["warmingUp"] = samples < AVG_N;
-  d["resetReason"] = resetReasonText();
-  d["lastStage"] = lastStage;
-  d["lastUptime"] = lastUptime;
-  size_t cdAddr = 0, cdSize = 0;
-  d["coredump"] = esp_core_dump_image_get(&cdAddr, &cdSize) == ESP_OK ? cdSize : 0;
-
-  JsonObject c = d["cam"].to<JsonObject>();
-  c["online"] = camOnline();
-  if (cam.known) c["ip"] = cam.ip.toString();
-  if (cam.seenMs) {
-    c["rssi"] = cam.rssi;
-    c["shot"] = cam.shot;
-    c["bytes"] = cam.bytes;
-    c["w"] = cam.w;
-    c["h"] = cam.h;
-    c["refresh"] = cam.refresh;
-    c["photoHour"] = cam.photoHour;
-    c["lastTg"] = cam.lastTg;
-    c["sd"] = cam.sd;
-    c["sensorOk"] = cam.sensorOk;
-    c["uptime"] = cam.uptime;
-  }
-
-  String out;
-  serializeJson(doc, out);
-  server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.send(200, "application/json", out);
-}
-
-// Writes to the current web client, but never for longer than timeoutMs in total.
-// WiFiClient::write() waits up to 10 s per call as soon as the browser stops acknowledging
-// (phone sleeps / drops off the weak WiFi mid-transfer). The old chunked /history did ~25
-// such writes and kept loop() stuck for over 90 s -> task watchdog reset (seen in a core dump).
-bool sendBounded(const char *buf, size_t len, uint32_t timeoutMs) {
-  int fd = server.client().fd();
-  uint32_t t0 = millis();
-  while (len) {
-    if (fd < 0 || millis() - t0 >= timeoutMs) return false;
-    int n = lwip_send(fd, buf, len, MSG_DONTWAIT);
-    if (n > 0) { buf += n; len -= n; continue; }
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return false;   // connection gone
-    delay(5);   // send buffer full: wait for the browser to acknowledge
-  }
-  return true;
-}
-
-void handleHistory() {
-  stage(60);
-  // built in RAM (~8 KB) and sent in one go with a time limit, see sendBounded()
-  String out;
-  out.reserve(histCount * 28 + 8);
-  out = "[";
-  int start = (histHead - histCount + HIST_N) % HIST_N;
-  // points recorded before NTP sync have t = 0; once the history has real timestamps they
-  // would break the chart's time axis, so leave them out
-  bool newestTimed = histCount && hist[(histHead - 1 + HIST_N) % HIST_N].t > 0;
-  bool first = true;
-  for (int i = 0; i < histCount; i++) {
-    const HistPoint &p = hist[(start + i) % HIST_N];
-    if (newestTimed && p.t == 0) continue;
-    out += first ? "[" : ",[";
-    first = false;
-    out += String(p.t) + ",";
-    out += (p.soil == NO_VAL ? String("null") : String(p.soil)) + ",";
-    out += (p.temp10 == NO_VAL ? String("null") : String(p.temp10 / 10.0f, 1)) + ",";
-    out += (p.hum10 == NO_VAL ? String("null") : String(p.hum10 / 10.0f, 1)) + "]";
-  }
-  out += "]";
-  server.setContentLength(out.length());
-  server.send(200, "application/json", "");   // header only (fits the empty send buffer at once)
-  stage(61);
-  sendBounded(out.c_str(), out.length(), 8000);
-}
-
-// Raw core dump the ESP-IDF wrote to the flash partition on the last crash / watchdog reset
-// (ELF format, read with esp-coredump / gdb against the matching firmware.elf).
-void handleCoreDump() {
-  size_t addr = 0, size = 0;
-  if (esp_core_dump_image_get(&addr, &size) != ESP_OK || size == 0) {
-    server.send(404, "text/plain", "no core dump");
-    return;
-  }
-  server.setContentLength(size);
-  server.send(200, "application/octet-stream", "");
-  static uint8_t buf[1024];
-  for (size_t off = 0; off < size; off += sizeof(buf)) {
-    size_t n = min(sizeof(buf), size - off);
-    if (spi_flash_read(addr + off, buf, n) != ESP_OK) return;
-    feedWdt();
-    if (!sendBounded((const char *)buf, n, 5000)) return;
-  }
-}
-
-void sendResult(bool ok, const String &msg) {
-  server.send(ok ? 200 : 400, "application/json",
-              String("{\"ok\":") + (ok ? "true" : "false") + ",\"msg\":\"" + msg + "\"}");
-}
-
-void handleCalibrate() {
-  String type = server.arg("type");
-  // calibrate on the 10 s mean (the EMA may still be catching up right after watering)
-  float ring = rawRing.avg();
-  if (samples < AVG_N || isnan(ring)) return sendResult(false, "Sensor still warming up, try again in a few seconds.");
-  int raw = lroundf(ring);
-  soilEma = avgRaw = ring;
-  if (type == "wet") {
-    if (abs(raw - dryRaw) < 150) return sendResult(false, "Reading is too close to the dry value - is the sensor in wet soil?");
-    wetRaw = raw;
-    saveSettings();
-    soilPct = rawToPct(avgRaw);
-    markWatered(false);
-    sendResult(true, "Calibrated: 100% = " + String(raw) + " mV");
-  } else if (type == "dry") {
-    if (abs(raw - wetRaw) < 150) return sendResult(false, "Reading is too close to the wet value - is the sensor dry?");
-    dryRaw = raw;
-    saveSettings();
-    soilPct = rawToPct(avgRaw);
-    sendResult(true, "Calibrated: 0% = " + String(raw) + " mV");
-  } else {
-    sendResult(false, "Unknown calibration type");
-  }
-}
-
-void handleResetMinMax() {
-  mmTemp.reset(); mmHum.reset(); mmSoil.reset();
-  mmSince = timeValid() ? time(nullptr) : 0;
-  saveMinMax();
-  sendResult(true, "Min/Max reset");
-}
-
-void handleSettings() {
-  if (server.hasArg("threshold")) alertThreshold = constrain(server.arg("threshold").toInt(), 5, 95);
-  if (server.hasArg("reportHour")) reportHour = constrain(server.arg("reportHour").toInt(), -1, 23);
-  saveSettings();
-  sendResult(true, "Settings saved");
-}
-
-void handleWatered() {
-  markWatered(false);
-  sendResult(true, "Watering logged");
-}
-
-void handleTelegramTest() {
-  if (!tgEnabled()) return sendResult(false, "Telegram is not configured (see config.h)");
-  bool ok = tgSendChecked(statusReport("Test from the dashboard"));
-  sendResult(ok, ok ? "Message sent" : "Sending failed");
-}
-
-void setupWeb() {
-  server.on("/", HTTP_GET, [] {   // 17 KB: same time limit as /history, see sendBounded()
-    server.setContentLength(sizeof(INDEX_HTML) - 1);
-    server.send(200, "text/html", "");
-    sendBounded(INDEX_HTML, sizeof(INDEX_HTML) - 1, 15000);
-  });
-  server.on("/data", HTTP_GET, handleData);
-  server.on("/history", HTTP_GET, handleHistory);
-  server.on("/coredump", HTTP_GET, handleCoreDump);
-  server.on("/api/calibrate", HTTP_POST, handleCalibrate);
-  server.on("/api/reset-minmax", HTTP_POST, handleResetMinMax);
-  server.on("/api/settings", HTTP_POST, handleSettings);
-  server.on("/api/watered", HTTP_POST, handleWatered);
-  server.on("/api/telegram-test", HTTP_POST, handleTelegramTest);
-  server.onNotFound([] { server.send(404, "text/plain", "404 - nothing growing here"); });
-  server.begin();
-}
-
-// ----------------------------------------------------------------------------
-//  WiFi
-// ----------------------------------------------------------------------------
-// Why did the chip (re)boot? Shown in the Telegram boot message and in /data.
 const char *resetReasonText() {
   switch (esp_reset_reason()) {
     case ESP_RST_POWERON:   return "power-on";
@@ -1188,70 +865,10 @@ const char *resetReasonText() {
   }
 }
 
-void setupWifi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(HOSTNAME);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  bootScreen("Connecting WiFi...");
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(250);
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("WiFi connected: http://%s\n", WiFi.localIP().toString().c_str());
-    bootScreen(WiFi.localIP().toString());
-  } else {
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP(AP_SSID, AP_PASSWORD);
-    apActive = true;
-    Serial.printf("WiFi failed - AP '%s' at http://%s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
-    bootScreen("AP " + WiFi.softAPIP().toString());
-  }
-  delay(2500);
-}
-
-void maintainWifi() {
-  // setAutoReconnect() alone is unreliable (never retries if the first connect failed, or after
-  // some disconnect reasons) -> actively retry, and reboot if the link stays down for too long.
-  static uint32_t lostSince = 0, lastTry = 0;
-  uint32_t now = millis();
-  if (WiFi.status() == WL_CONNECTED) {
-    if (lostSince) Serial.printf("WiFi back after %lus\n", (unsigned long)((now - lostSince) / 1000));
-    lostSince = 0;
-  } else {
-    if (!lostSince) { lostSince = now; lastTry = now; Serial.println("WiFi lost"); }
-    if (now - lastTry >= 20000) {          // retry every 20 s
-      lastTry = now;
-      Serial.println("WiFi reconnect attempt");
-      WiFi.disconnect();
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    }
-    if (now - lostSince >= 10UL * 60UL * 1000UL) {   // 10 min without WiFi -> full restart
-      Serial.println("WiFi down for 10 min - restarting");
-      persistAll();
-      delay(200);
-      ESP.restart();
-    }
-  }
-  if (apActive && WiFi.status() == WL_CONNECTED) {
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_STA);
-    apActive = false;
-  }
-  if (!bootMsgSent && WiFi.status() == WL_CONNECTED && tgEnabled()) {
-    bootMsgSent = tgSend("🌱 <b>Green Guardian is online</b>\nDashboard: http://" + WiFi.localIP().toString() +
-                         "\nReset reason: " + String(resetReasonText()) +
-                         (darThisBoot ? " (DHT22 not responding for 5 min)" : "") + "\nSend /help for commands.");
-  }
-}
-
-// ----------------------------------------------------------------------------
-//  Setup / loop
-// ----------------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== Green Guardian ===");
+  Serial.println("\n=== Green Guardian sensor ===");
   Serial.printf("Reset reason: %s\n", resetReasonText());
   if (bcMagic == BC_MAGIC && esp_reset_reason() != ESP_RST_POWERON) {
     lastStage = bcStage;
@@ -1267,7 +884,7 @@ void setup() {
 
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_SOIL, ADC_11db);
-  dht.begin();
+  pinMode(PIN_DHT, INPUT_PULLUP);
 
   Wire.begin(I2C_SDA, I2C_SCL);
   oledOk = oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
@@ -1282,18 +899,30 @@ void setup() {
   delay(1500);
 
   loadSettings();
-  fsOk = LittleFS.begin(true);   // formats the partition on first use
-  if (!fsOk) Serial.println("LittleFS mount failed - history won't survive restarts");
-  loadHistory();
-  setupWifi();
+  setenv("TZ", TZ_INFO, 1);
+  tzset();
 
-  configTzTime(TZ_INFO, NTP_SERVER);
-  tgClient.setInsecure();
-  // defaults are 30 s connect + 120 s TLS handshake -> would trip the watchdog on a dead link
-  tgClient.setTimeout(8);             // seconds (Core 2.x)
-  tgClient.setHandshakeTimeout(12);   // seconds
+  // radio: station mode without a connection, on the router's channel
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(SENSOR_HOSTNAME);
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false, false);
+  WiFi.setSleep(false);
+  bootScreen("Searching channel...");
+  findChannel();
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init failed - restarting");
+    delay(1000);
+    ESP.restart();
+  }
+  esp_now_register_recv_cb(onNowRecv);
+  esp_now_register_send_cb(onNowSent);
+  addPeer(BCAST);
+  bootScreen("Channel " + String(channel));
+  delay(1000);
 
-  ArduinoOTA.setHostname(HOSTNAME);
+  ArduinoOTA.setHostname(SENSOR_HOSTNAME);
   ArduinoOTA.setPassword(OTA_PASSWORD);
   ArduinoOTA.onStart([] {
     esp_task_wdt_delete(NULL);   // the upload blocks loop() for a while
@@ -1301,11 +930,6 @@ void setup() {
     bootScreen("OTA update...");
   });
   ArduinoOTA.onError([](ota_error_t) { esp_task_wdt_add(NULL); });   // aborted update: watchdog back on
-  ArduinoOTA.begin();
-  MDNS.addService("http", "tcp", 80);
-
-  setupWeb();
-  camUdp.begin(CAM_LINK_PORT);
 
   esp_task_wdt_init(WDT_TIMEOUT_S, true);   // reboot if loop() hangs
   esp_task_wdt_add(NULL);
@@ -1313,7 +937,7 @@ void setup() {
 
 // Heap fragmentation guard: restart if memory gets critically low (settings live in NVS, so nothing is lost)
 void checkHeap() {
-  if (ESP.getFreeHeap() < HEAP_MIN_FREE || ESP.getMaxAllocHeap() < HEAP_MIN_BLOCK) {
+  if (ESP.getFreeHeap() < 25000 || ESP.getMaxAllocHeap() < 12000) {
     Serial.printf("Low heap (free %u, block %u) - restarting\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     persistAll();
     delay(200);
@@ -1322,21 +946,20 @@ void checkHeap() {
 }
 
 void loop() {
-  static uint32_t tSample = 0, tPage = 0, tRedraw = 0, tHist = 0, tWater = 0,
-                  tAlert = 0, tTg = 0, tPersist = 0, tDaily = 0, tHeap = 0, tCam = 0;
-  static bool histSeeded = false;
+  static uint32_t tSample = 0, tPage = 0, tRedraw = 0, tSend = 0, tLink = 0, tPersist = 0, tHeap = 0;
   uint32_t now = millis();
 
   feedWdt();
   stage(10);
-  server.handleClient();
+  handleCtrl();
   stage(11);
-  ArduinoOTA.handle();
+  if (otaStarted) ArduinoOTA.handle();
 
   stage(12);
   if (now - tSample >= 1000) { tSample = now; sampleSensors(); }
   stage(13);
-  if (now - tCam >= 250) { tCam = now; pollCamLink(); }
+  if (sendNow || now - tSend >= GG_STATE_PERIOD_MS) { sendNow = false; tSend = now; sendState(); }
+  if (restartAt && (int32_t)(now - restartAt) >= 0) { delay(100); ESP.restart(); }
 
   stage(14);
   if (oledOk) {
@@ -1355,20 +978,7 @@ void loop() {
   }
 
   stage(15);
-  if (samples >= AVG_N && (!histSeeded || now - tHist >= HIST_INTERVAL_MS)) {
-    tHist = now; histSeeded = true; recordHistory();
-  }
-  stage(16);
-  if (now - tWater >= 30000) { tWater = now; checkWatering(); }
-  if (now - tAlert >= 10000) {
-    tAlert = now;
-    stage(17); maintainWifi();
-    stage(18); checkAlerts();
-  }
-  stage(19);
-  if (now - tDaily >= 30000) { tDaily = now; checkDailyReport(); }
-  stage(20);
-  if (now - tTg >= 8000) { tTg = now; pollTelegram(); }
+  if (now - tLink >= 1000) { tLink = now; maintainLink(); }
   stage(21);
   if (now - tHeap >= 60000) { tHeap = now; checkHeap(); }
   stage(22);
