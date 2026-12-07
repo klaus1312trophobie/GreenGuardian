@@ -32,6 +32,7 @@
 #include "config.h"
 #include "cam_link.h"
 #include "gg_now.h"
+#include "gg_restart.h"
 #include "webpage.h"
 
 // ----------------------------------------------------------------------------
@@ -296,9 +297,7 @@ bool capture() {
     captureFails++;
     Serial.printf("Capture failed (%u in a row)\n", captureFails);
     if (captureFails >= 5) {            // camera hangs -> only a restart brings it back
-      Serial.println("Camera not responding - restarting");
-      delay(200);
-      ESP.restart();
+      ggRestart("camera not responding");
     }
   }
   return ok;
@@ -578,6 +577,7 @@ inline float fromInt(int16_t v) { return v == GG_NO_VAL ? NAN : (float)v; }
 bool sensorRebooted = false;     // set when the sensor's uptime jumped back
 uint32_t sensorRebootReason = 0;
 bool sensorRebootDar = false;
+char sensorRebootCause[25];
 
 // Takes over the newest sensor packet (if any) and refreshes the grow values.
 void handleSensor() {
@@ -593,6 +593,8 @@ void handleSensor() {
       sensorRebooted = true;
       sensorRebootReason = s.resetReason;
       sensorRebootDar = s.flags & GG_F_DAR_BOOT;
+      memcpy(sensorRebootCause, s.restartCause, sizeof(s.restartCause));
+      sensorRebootCause[24] = 0;
     }
     // settings of the old all-in-one sensor firmware: taken over once
     if (!growPrefsSaved) {
@@ -1045,7 +1047,7 @@ bool senRebootMsgPending = false;
 
 void checkSensorLink() {
   if (sensorRebooted) { sensorRebooted = false; senRebootMsgPending = true; }
-  if (senRebootMsgPending && tgSend(String("🔄 <b>Sensor ESP restarted</b>\nReason: ") + resetText(sensorRebootReason) +
+  if (senRebootMsgPending && tgSend(String("🔄 <b>Sensor ESP restarted</b>\nReason: ") + ggResetText(resetText(sensorRebootReason), sensorRebootCause) +
                                     (sensorRebootDar ? " (DHT22 not responding for 5 min)" : ""))) {
     senRebootMsgPending = false;
   }
@@ -1058,7 +1060,7 @@ void checkSensorLink() {
   }
   if (!bootMsgSent && WiFi.status() == WL_CONNECTED && tgEnabled()) {
     bootMsgSent = tgSend("🌱 <b>Green Guardian is online</b>\nDashboard: http://" + WiFi.localIP().toString() +
-                         "  or  http://" HOSTNAME ".local\nReset reason: " + String(resetReasonText()) +
+                         "  or  http://" HOSTNAME ".local\nReset reason: " + ggResetText(resetReasonText(), ggLastCause) +
                          "\nSend /help for commands.");
   }
 }
@@ -1104,7 +1106,7 @@ void handleData() {
   d["dhtOk"] = sensorOnline() && (sen.flags & GG_F_DHT_OK);
   d["dhtErrors"] = sen.dhtErrors;
   d["warmingUp"] = sensorOnline() && (sen.flags & GG_F_WARMING_UP);
-  d["resetReason"] = resetReasonText();
+  d["resetReason"] = ggResetText(resetReasonText(), ggLastCause);
   size_t cdAddr = 0, cdSize = 0;
   d["coredump"] = esp_core_dump_image_get(&cdAddr, &cdSize) == ESP_OK ? cdSize : 0;
 
@@ -1126,7 +1128,9 @@ void handleData() {
     s["freeHeap"] = sen.freeHeap;
     s["minHeap"] = sen.minHeap;
     s["maxAlloc"] = sen.maxAlloc;
-    s["resetReason"] = resetText(sen.resetReason);
+    char cause[25] = {};
+    memcpy(cause, sen.restartCause, sizeof(sen.restartCause));
+    s["resetReason"] = ggResetText(resetText(sen.resetReason), cause);
     s["lastStage"] = sen.lastStage;
     s["lastUptime"] = sen.lastUptime;
     s["coredump"] = sen.coredump;
@@ -1290,7 +1294,7 @@ void handleTune() {
     prefs.end();
     sendJson(200, "{\"ok\":true,\"msg\":\"Defaults restored - camera restarts\"}");
     delay(300);
-    ESP.restart();
+    ggRestart("picture settings reset");
   }
   bool changed = false;
   auto take = [&](const char *key, int &v, int lo, int hi) {
@@ -1462,9 +1466,8 @@ void maintainWifi() {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   }
   if (now - lostSince >= 10UL * 60UL * 1000UL) {      // 10 min without WiFi -> full restart
-    Serial.println("WiFi down for 10 min - restarting");
-    delay(200);
-    ESP.restart();
+    saveHistory();
+    ggRestart("WiFi down 10 min");
   }
 }
 
@@ -1480,7 +1483,8 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\n=== Green Guardian (tent camera + hub) ===");
-  Serial.printf("Reset reason: %s\n", resetReasonText());
+  ggRestartCauseLoad();
+  Serial.printf("Reset reason: %s %s\n", resetReasonText(), ggLastCause);
 
   prefs.begin("ggcam", true);
   lastPhotoKey = prefs.getInt("photoKey", 0);
@@ -1505,6 +1509,7 @@ void setup() {
   ArduinoOTA.setHostname(HOSTNAME);
   ArduinoOTA.setPassword(OTA_PASSWORD);
   ArduinoOTA.onStart([] { wdtPause(); saveHistory(); });   // the upload blocks loop() for a while
+  ArduinoOTA.onEnd([] { ggRestartNote("OTA update"); });
   ArduinoOTA.onError([](ota_error_t) { wdtResume(); });    // aborted update: watchdog back on
   ArduinoOTA.begin();
   MDNS.addService("http", "tcp", 80);
@@ -1521,8 +1526,7 @@ void checkHeap() {
   if (ESP.getFreeHeap() < 30000 || ESP.getMaxAllocHeap() < 16000) {
     Serial.printf("Low heap (free %u, block %u) - restarting\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     saveHistory();
-    delay(200);
-    ESP.restart();
+    ggRestart("low heap");
   }
 }
 

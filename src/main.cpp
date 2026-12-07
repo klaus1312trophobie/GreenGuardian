@@ -31,6 +31,7 @@
 
 #include "config.h"
 #include "gg_now.h"
+#include "gg_restart.h"
 
 #ifndef SENSOR_HOSTNAME
 #define SENSOR_HOSTNAME "greenguardian-sensor"   // OTA address while in WiFi
@@ -339,8 +340,7 @@ void dhtAutoRestartCheck() {
   darEpoch = now;
   darState = DAR_PENDING;
   persistAll();
-  delay(200);
-  ESP.restart();
+  ggRestart("DHT22 silent 5 min");
 }
 
 void sampleSensors() {
@@ -518,6 +518,7 @@ void sendState() {
   s.legacyReportHour = legacyReportHour;
   s.legacyWatered = legacyWatered;
   s.legacyReportKey = legacyReportKey;
+  strncpy(s.restartCause, ggLastCause, sizeof(s.restartCause) - 1);
   // unicast once the camera is known (gives a delivery report); broadcast while it is lost,
   // so a replaced camera is found as well
   esp_now_send(camKnown && camLinkOk() ? camMac : BCAST, (const uint8_t *)&s, sizeof(s));
@@ -869,7 +870,8 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\n=== Green Guardian sensor ===");
-  Serial.printf("Reset reason: %s\n", resetReasonText());
+  ggRestartCauseLoad();
+  Serial.printf("Reset reason: %s %s\n", resetReasonText(), ggLastCause);
   if (bcMagic == BC_MAGIC && esp_reset_reason() != ESP_RST_POWERON) {
     lastStage = bcStage;
     lastUptime = bcUptime;
@@ -912,9 +914,8 @@ void setup() {
   bootScreen("Searching channel...");
   findChannel();
   if (esp_now_init() != ESP_OK) {
-    Serial.println("ESP-NOW init failed - restarting");
-    delay(1000);
-    ESP.restart();
+    delay(800);
+    ggRestart("ESP-NOW init failed");
   }
   esp_now_register_recv_cb(onNowRecv);
   esp_now_register_send_cb(onNowSent);
@@ -929,6 +930,7 @@ void setup() {
     persistAll();
     bootScreen("OTA update...");
   });
+  ArduinoOTA.onEnd([] { ggRestartNote("OTA update"); });
   ArduinoOTA.onError([](ota_error_t) { esp_task_wdt_add(NULL); });   // aborted update: watchdog back on
 
   esp_task_wdt_init(WDT_TIMEOUT_S, true);   // reboot if loop() hangs
@@ -940,8 +942,7 @@ void checkHeap() {
   if (ESP.getFreeHeap() < 25000 || ESP.getMaxAllocHeap() < 12000) {
     Serial.printf("Low heap (free %u, block %u) - restarting\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     persistAll();
-    delay(200);
-    ESP.restart();
+    ggRestart("low heap");
   }
 }
 
@@ -959,7 +960,7 @@ void loop() {
   if (now - tSample >= 1000) { tSample = now; sampleSensors(); }
   stage(13);
   if (sendNow || now - tSend >= GG_STATE_PERIOD_MS) { sendNow = false; tSend = now; sendState(); }
-  if (restartAt && (int32_t)(now - restartAt) >= 0) { delay(100); ESP.restart(); }
+  if (restartAt && (int32_t)(now - restartAt) >= 0) { delay(100); ggRestart("requested by dashboard"); }
 
   stage(14);
   if (oledOk) {

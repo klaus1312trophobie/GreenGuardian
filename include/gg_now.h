@@ -90,6 +90,7 @@ struct GgState {
   int8_t legacyReportHour;   // -2 = none
   uint32_t legacyWatered;
   int32_t legacyReportKey;
+  char restartCause[24];     // why the firmware restarted itself (gg_restart.h), "" = unknown
 };
 
 struct GgCtrl {
