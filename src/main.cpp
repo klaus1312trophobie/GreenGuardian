@@ -95,11 +95,15 @@ int soilPct = -1;
 //  Settings (persisted). The sensor owns everything the OLED needs: soil calibration,
 //  water threshold and min/max. The camera changes them with ESP-NOW commands.
 // ----------------------------------------------------------------------------
-// Soil calibration in millivolts (analogReadMilliVolts, eFuse-corrected). Older firmware
-// stored raw ADC counts under "dry"/"wet"; those keys are left untouched and converted
-// once to mV ("dryMv"/"wetMv") with the same characterisation analogReadMilliVolts uses.
-int dryRaw = DEFAULT_DRY_RAW;   // mV
-int wetRaw = DEFAULT_WET_RAW;   // mV
+// Soil calibration: analog sensor in millivolts (analogReadMilliVolts, eFuse-corrected),
+// STEMMA soil sensor in its own counts; dryRaw/wetRaw is the set of the sensor in use.
+// Older firmware stored raw ADC counts under "dry"/"wet"; those keys are left untouched and
+// converted once to mV ("dryMv"/"wetMv") with the same characterisation analogReadMilliVolts uses.
+int dryMv = DEFAULT_DRY_RAW, wetMv = DEFAULT_WET_RAW;   // analog sensor
+int dryCap = 350, wetCap = 1000;                        // STEMMA soil sensor (rough defaults)
+int dryRaw = DEFAULT_DRY_RAW;   // in use
+int wetRaw = DEFAULT_WET_RAW;
+extern bool stemmaOk;
 int alertThreshold = DEFAULT_ALERT_THRESHOLD;
 // settings of the old all-in-one firmware, handed to the camera once (it owns them now)
 int8_t legacyReportHour = -2;
@@ -110,8 +114,12 @@ int countsToMv(int counts);
 
 void loadSettings() {
   prefs.begin("guardian", true);
-  dryRaw = prefs.isKey("dryMv") ? prefs.getInt("dryMv") : countsToMv(prefs.getInt("dry", DEFAULT_DRY_RAW));
-  wetRaw = prefs.isKey("wetMv") ? prefs.getInt("wetMv") : countsToMv(prefs.getInt("wet", DEFAULT_WET_RAW));
+  dryMv = prefs.isKey("dryMv") ? prefs.getInt("dryMv") : countsToMv(prefs.getInt("dry", DEFAULT_DRY_RAW));
+  wetMv = prefs.isKey("wetMv") ? prefs.getInt("wetMv") : countsToMv(prefs.getInt("wet", DEFAULT_WET_RAW));
+  dryCap = prefs.getInt("dryCap", dryCap);
+  wetCap = prefs.getInt("wetCap", wetCap);
+  dryRaw = dryMv;
+  wetRaw = wetMv;
   alertThreshold = prefs.getInt("thresh", DEFAULT_ALERT_THRESHOLD);
   if (prefs.isKey("repHour")) legacyReportHour = prefs.getInt("repHour");
   legacyWatered = prefs.getULong("watered", 0);
@@ -124,9 +132,13 @@ void loadSettings() {
 }
 
 void saveSettings() {
+  if (stemmaOk) { dryCap = dryRaw; wetCap = wetRaw; }
+  else { dryMv = dryRaw; wetMv = wetRaw; }
   prefs.begin("guardian", false);
-  prefs.putInt("dryMv", dryRaw);
-  prefs.putInt("wetMv", wetRaw);
+  prefs.putInt("dryMv", dryMv);
+  prefs.putInt("wetMv", wetMv);
+  prefs.putInt("dryCap", dryCap);
+  prefs.putInt("wetCap", wetCap);
   prefs.putInt("thresh", alertThreshold);
   prefs.end();
 }
@@ -208,6 +220,97 @@ const char *vpdStage(float v) {
   return "too high: stress";
 }
 
+// ----------------------------------------------------------------------------
+//  Optional I2C sensors on the OLED's bus, found automatically, also when plugged in later:
+//  Adafruit SHT45 (0x44) replaces the DHT22, Adafruit STEMMA soil sensor (seesaw, 0x36)
+//  replaces the analog soil sensor. If one stops answering, the old sensor takes over again.
+// ----------------------------------------------------------------------------
+constexpr uint8_t SHT4X_ADDR = 0x44, SEESAW_ADDR = 0x36;
+bool shtOk = false, stemmaOk = false;          // in use
+uint8_t shtFails = 0, stemmaFails = 0;
+uint16_t i2cRecoveries = 0;
+
+bool i2cPresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+// A sensor that hangs mid-transfer can hold SDA low and block the whole bus (OLED included):
+// clock it free and send a STOP, then start the bus again.
+void i2cRecover() {
+  Wire.end();
+  pinMode(I2C_SDA, INPUT_PULLUP);
+  pinMode(I2C_SCL, OUTPUT_OPEN_DRAIN);
+  digitalWrite(I2C_SCL, HIGH);
+  for (int i = 0; i < 9 && digitalRead(I2C_SDA) == LOW; i++) {
+    digitalWrite(I2C_SCL, LOW);
+    delayMicroseconds(5);
+    digitalWrite(I2C_SCL, HIGH);
+    delayMicroseconds(5);
+  }
+  pinMode(I2C_SDA, OUTPUT_OPEN_DRAIN);
+  digitalWrite(I2C_SDA, LOW);
+  delayMicroseconds(5);
+  digitalWrite(I2C_SDA, HIGH);
+  delayMicroseconds(5);
+  Wire.begin(I2C_SDA, I2C_SCL);
+  i2cRecoveries++;
+}
+
+uint8_t shtCrc(const uint8_t *d) {           // CRC-8, polynomial 0x31, init 0xFF (Sensirion)
+  uint8_t c = 0xFF;
+  for (int i = 0; i < 2; i++) {
+    c ^= d[i];
+    for (int b = 0; b < 8; b++) c = c & 0x80 ? (c << 1) ^ 0x31 : c << 1;
+  }
+  return c;
+}
+
+// SHT45, high precision (~9 ms). false = no answer or a CRC error.
+bool shtRead(float &t, float &h) {
+  Wire.beginTransmission(SHT4X_ADDR);
+  Wire.write(0xFD);
+  if (Wire.endTransmission() != 0) return false;
+  delay(10);
+  if (Wire.requestFrom(SHT4X_ADDR, (uint8_t)6) != 6) return false;
+  uint8_t b[6];
+  for (auto &x : b) x = Wire.read();
+  if (shtCrc(b) != b[2] || shtCrc(b + 3) != b[5]) return false;
+  t = -45 + 175.0f * (uint16_t)((b[0] << 8) | b[1]) / 65535.0f;
+  h = constrain(-6 + 125.0f * (uint16_t)((b[3] << 8) | b[4]) / 65535.0f, 0.0f, 100.0f);
+  return true;
+}
+
+// seesaw register read: the chip needs a few ms between request and answer
+bool seesawRead(uint8_t base, uint8_t fn, uint8_t *buf, uint8_t n, uint16_t waitUs) {
+  Wire.beginTransmission(SEESAW_ADDR);
+  Wire.write(base);
+  Wire.write(fn);
+  if (Wire.endTransmission() != 0) return false;
+  delayMicroseconds(waitUs);
+  if (Wire.requestFrom(SEESAW_ADDR, n) != n) return false;
+  for (int i = 0; i < n; i++) buf[i] = Wire.read();
+  return true;
+}
+
+bool stemmaProbe() {
+  uint8_t id = 0;
+  return seesawRead(0x00, 0x01, &id, 1, 1000) && id == 0x55;   // status base, hardware id (SAMD09/10)
+}
+
+// capacitive moisture: touch channel 0, ~300 in dry air .. ~1000+ in wet soil
+bool stemmaMoisture(int &v) {
+  uint8_t b[2];
+  for (int i = 0; i < 3; i++) {
+    if (seesawRead(0x0F, 0x10, b, 2, 5000)) {
+      uint16_t x = (b[0] << 8) | b[1];
+      if (x != 0xFFFF) { v = x; return true; }
+    }
+    delay(1);
+  }
+  return false;
+}
+
 // 32 reads in mV spread over ~6 ms, sorted; the 8 lowest and 8 highest are dropped and the
 // middle half is averaged (robust against ADC noise and WiFi TX ripple on the supply).
 // GPIO34 is on ADC1, so WiFi does not block or corrupt the reading (that only hits ADC2).
@@ -243,6 +346,30 @@ struct SpikeFilter {
   }
 };
 SpikeFilter tempFilter, humFilter, rawFilter;
+
+// switches the soil source; the sensors have different units, so the filters start over
+void selectSoil(bool stemma) {
+  stemmaOk = stemma;
+  stemmaFails = 0;
+  dryRaw = stemma ? dryCap : dryMv;
+  wetRaw = stemma ? wetCap : wetMv;
+  rawFilter = SpikeFilter();
+  rawRing = Ring();
+  soilEma = NAN;
+}
+
+void useSht(bool on) {
+  shtOk = on;
+  shtFails = 0;
+  tempFilter = SpikeFilter(); humFilter = SpikeFilter();
+  tempRing = Ring(); humRing = Ring();
+}
+
+// every 30 s (and at start): a newly plugged-in I2C sensor takes over
+void i2cProbe() {
+  if (!shtOk && i2cPresent(SHT4X_ADDR)) useSht(true);
+  if (!stemmaOk && stemmaProbe()) selectSoil(true);
+}
 
 // Failed / implausible DHT reads keep the last good values; only after this long without
 // a single good reading do the values go to "--".
@@ -347,15 +474,25 @@ void dhtAutoRestartCheck() {
 }
 
 void sampleSensors() {
-  bool resting = (int32_t)(millis() - dhtRestUntil) < 0;
-  if (!resting && (!dhtReadOnce || millis() - dhtReadMs >= 2000)) {   // DHT22: at most one read per 2 s
-    dhtReadOnce = true;
-    dhtReadMs = millis();
-    uint8_t r = dhtRead(dhtT, dhtH);
-    dhtResultCount[r]++;
-    if (r != DHT_OK) { dhtLastFail = r; dhtLastFailMs = millis(); }
+  float t = NAN, h = NAN;
+  if (shtOk && !shtRead(t, h) && ++shtFails >= 5) {     // SHT45 gone: the DHT22 takes over
+    useSht(false);
+    i2cRecover();
   }
-  float t = dhtT, h = dhtH;
+  if (!shtOk) {
+    bool resting = (int32_t)(millis() - dhtRestUntil) < 0;
+    if (!resting && (!dhtReadOnce || millis() - dhtReadMs >= 2000)) {   // DHT22: at most one read per 2 s
+      dhtReadOnce = true;
+      dhtReadMs = millis();
+      uint8_t r = dhtRead(dhtT, dhtH);
+      dhtResultCount[r]++;
+      if (r != DHT_OK) { dhtLastFail = r; dhtLastFailMs = millis(); }
+    }
+    t = dhtT;
+    h = dhtH;
+  } else if (!isnan(t)) {
+    shtFails = 0;
+  }
   bool plausible = !isnan(t) && !isnan(h) && t > -20 && t < 70 && h > 0 && h <= 100;   // 0/0 is a typical DHT glitch
   if (plausible) {
     bool tOk = tempFilter.accept(t, 3.0f);   // °C per second
@@ -368,7 +505,7 @@ void sampleSensors() {
     }
   } else {
     dhtErrors++;
-    if (++dhtFailStreak % 30 == 0) {   // 30 s without a good reading: let the sensor rest
+    if (++dhtFailStreak % 30 == 0 && !shtOk) {   // 30 s without a good reading: let the DHT22 rest
       pinMode(PIN_DHT, INPUT_PULLUP);
       dhtRestUntil = millis() + 20000;
       dhtRests++;
@@ -378,10 +515,18 @@ void sampleSensors() {
     tempRing = Ring(); humRing = Ring();
     tempFilter = SpikeFilter(); humFilter = SpikeFilter();
   }
-  dhtAutoRestartCheck();
+  if (!shtOk) dhtAutoRestartCheck();   // a restart only ever helped the DHT22
 
-  int raw = readSoilRaw();
-  if (rawFilter.accept(raw, 300)) {   // mV per second
+  int raw = 0;
+  bool soilOk = true;
+  if (stemmaOk && !stemmaMoisture(raw)) {
+    soilOk = false;
+    if (++stemmaFails >= 5) { selectSoil(false); i2cRecover(); }   // the analog sensor takes over
+  } else if (stemmaOk) {
+    stemmaFails = 0;
+  }
+  if (!stemmaOk && soilOk) raw = readSoilRaw();
+  if (soilOk && rawFilter.accept(raw, 300)) {   // mV (analog) or counts (STEMMA) per second
     rawRing.push(raw);
     soilEma = isnan(soilEma) ? raw : soilEma + SOIL_EMA_ALPHA * (raw - soilEma);
   }
@@ -528,6 +673,8 @@ void sendState() {
   s.rescans = rescans;
   s.fallbacks = fallbacks;
   s.build = GG_BUILD;
+  s.sensorFlags = (shtOk ? GG_S_SHT45 : 0) | (stemmaOk ? GG_S_STEMMA : 0);
+  s.i2cRecoveries = i2cRecoveries;
   // unicast once the camera is known (gives a delivery report); broadcast while it is lost,
   // so a replaced camera is found as well
   esp_now_send(camKnown && camLinkOk() ? camMac : BCAST, (const uint8_t *)&s, sizeof(s));
@@ -1132,6 +1279,7 @@ void setup() {
   delay(1500);
 
   loadSettings();
+  i2cProbe();                         // SHT45 / STEMMA soil sensor connected?
   // an update the bootloader rolled back shows up once as restart cause (dashboard, Telegram)
   if (const esp_partition_t *bad = esp_ota_get_last_invalid_partition()) {
     prefs.begin("guardian", false);
@@ -1187,7 +1335,7 @@ void checkHeap() {
 }
 
 void loop() {
-  static uint32_t tSample = 0, tPage = 0, tRedraw = 0, tSend = 0, tLink = 0, tPersist = 0, tHeap = 0, tTrend = 0;
+  static uint32_t tSample = 0, tPage = 0, tRedraw = 0, tSend = 0, tLink = 0, tPersist = 0, tHeap = 0, tTrend = 0, tI2c = 0;
   uint32_t now = millis();
 
   feedWdt();
@@ -1230,6 +1378,8 @@ void loop() {
     // a new firmware confirms itself once it talks to the camera (or is in WiFi for an update)
     ggOtaCheck(now > 30000 && (camLinkOk() || (wifiMode && WiFi.status() == WL_CONNECTED)));
   }
+  stage(16);
+  if (now - tI2c >= 30000) { tI2c = now; i2cProbe(); }
   stage(21);
   if (now - tHeap >= 60000) { tHeap = now; checkHeap(); }
   stage(22);

@@ -1121,6 +1121,13 @@ void handleSensor() {
       if (s.rescans > sen.rescans) logEvent("Sensor searched the WiFi channel (%u)", s.rescans);
       if (s.fallbacks > sen.fallbacks) logEvent("Sensor joined WiFi by itself (camera silent)");
       if ((sen.flags & GG_F_OTA_PENDING) && !(s.flags & GG_F_OTA_PENDING)) logEvent("Sensor firmware confirmed");
+      if ((s.sensorFlags ^ sen.sensorFlags) & GG_S_SHT45)
+        logEvent(s.sensorFlags & GG_S_SHT45 ? "SHT45 found: replaces the DHT22" : "SHT45 not answering: DHT22 takes over");
+      if ((s.sensorFlags ^ sen.sensorFlags) & GG_S_STEMMA)
+        logEvent(s.sensorFlags & GG_S_STEMMA ? "STEMMA soil sensor found, takes over" : "STEMMA soil sensor gone: analog takes over");
+      if (s.i2cRecoveries > sen.i2cRecoveries) logEvent("I2C bus freed (a sensor hung)");
+    } else if (s.sensorFlags) {                      // first packet since the camera started
+      logEvent("Sensors: %s, %s soil", s.sensorFlags & GG_S_SHT45 ? "SHT45" : "DHT22", s.sensorFlags & GG_S_STEMMA ? "STEMMA" : "analog");
     }
     if (senSeenMs && s.build != sen.build) logEvent("Sensor firmware %08X", (unsigned)s.build);
     // settings of the old all-in-one sensor firmware: taken over once
@@ -1635,6 +1642,9 @@ void handleData() {
     snprintf(b, sizeof(b), "%08X", (unsigned)sen.build);
     s["build"] = b;
     s["probation"] = (bool)(sen.flags & GG_F_OTA_PENDING);
+    s["climate"] = sen.sensorFlags & GG_S_SHT45 ? "SHT45" : "DHT22";
+    s["soil"] = sen.sensorFlags & GG_S_STEMMA ? "STEMMA" : "analog";
+    s["i2cRecoveries"] = sen.i2cRecoveries;
     s["channel"] = sen.channel;
     s["wifi"] = (bool)(sen.flags & GG_F_WIFI);
     if (sen.ip) s["ip"] = IPAddress(sen.ip).toString();
