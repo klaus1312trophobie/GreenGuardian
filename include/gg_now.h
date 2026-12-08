@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 #define GG_NOW_MAGIC     0x4E47   // "GN"
-#define GG_NOW_VERSION   4   // 2: 32-bit command ids, 3: counters + build id, 4: I2C sensors
+#define GG_NOW_VERSION   5   // 2: 32-bit command ids, 3: counters + build id, 4: I2C sensors, 5: soil temp. comp.
 #define GG_STATE_PERIOD_MS 2000
 #define GG_SENSOR_OFFLINE_MS 15000  // camera: no state for this long = sensor offline
 #define GG_CAM_LOST_MS   20000      // sensor: no answer for this long = rescan the channel
@@ -102,6 +102,8 @@ struct GgState {
   uint32_t build;            // firmware build id (gg_build.h)
   uint8_t sensorFlags;       // GG_S_* : which sensors are in use
   uint16_t i2cRecoveries;    // times the I2C bus had to be freed
+  int16_t soilTemp10;        // estimated soil temperature x10 (smoothed air temperature), GG_NO_VAL = none
+  uint16_t soilMvRaw;        // soil reading before the temperature compensation (soilMv is after)
 };
 
 struct GgCtrl {

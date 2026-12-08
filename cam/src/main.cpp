@@ -1268,9 +1268,13 @@ uint32_t dryAlertLastMs = 0;
 constexpr uint32_t DRY_REMINDER_MS = 6UL * 3600UL * 1000UL;  // remind every 6 h
 bool hotAlertActive = false, coldAlertActive = false;
 
-// Watering detection: soil % every 30 s over the last 3 minutes
-int waterWindow[6];
+// Watering detection: soil % every 30 s over the last 15 minutes; a rise of WATER_RISE points
+// counts as watering. Across a gap (camera restart, sensor away) the first value is compared
+// with the last one in the history, so a watering during the gap is not missed either.
+constexpr int WATER_WIN = 30, WATER_RISE = 12;
+int waterWindow[WATER_WIN];
 int waterWindowIdx = 0, waterWindowCount = 0;
+bool waterGapChecked = false;
 
 String statusReport(const char *title) {
   float vpd = calcVpd(avgTemp, avgHum);
@@ -1391,14 +1395,34 @@ void loadHistory() {
 }
 
 void checkWatering() {
-  if (soilPct < 0) return;
+  if (soilPct < 0 || !sensorReady()) {        // gap: start over, compare with the history later
+    waterWindowCount = 0;
+    waterGapChecked = false;
+    return;
+  }
+  bool recentlyLogged = timeValid() && lastWatered && time(nullptr) - lastWatered < 3600;
+  if (!waterGapChecked && timeValid()) {      // first value after a gap
+    waterGapChecked = true;
+    uint32_t now = time(nullptr);
+    for (int i = 1; i <= histCount; i++) {    // newest value from before the gap (max. 6 h old)
+      const HistPoint &p = hist[(histHead - i + HIST_N) % HIST_N];
+      if (!p.t || now - p.t > 6UL * 3600UL) break;
+      if (p.soil == NO_VAL || now - p.t < 180) continue;
+      if (soilPct - p.soil >= WATER_RISE && !recentlyLogged) {
+        logEvent("Watering detected after a gap (%d -> %d %%)", p.soil, soilPct);
+        markWatered(true);
+        return;
+      }
+      break;
+    }
+  }
   waterWindow[waterWindowIdx] = soilPct;
-  waterWindowIdx = (waterWindowIdx + 1) % 6;
-  if (waterWindowCount < 6) waterWindowCount++;
+  waterWindowIdx = (waterWindowIdx + 1) % WATER_WIN;
+  if (waterWindowCount < WATER_WIN) waterWindowCount++;
   int lowest = 101;
-  for (int i = 0; i < waterWindowCount; i++) lowest = min(lowest, waterWindow[i]);
-  bool recentlyLogged = timeValid() && lastWatered && time(nullptr) - lastWatered < 1800;
-  if (soilPct - lowest >= 15 && !recentlyLogged) {
+  for (int i = 0; i < waterWindowCount; i++) lowest = min(lowest, waterWindow[(waterWindowIdx - 1 - i + WATER_WIN) % WATER_WIN]);
+  if (soilPct - lowest >= WATER_RISE && !recentlyLogged) {
+    logEvent("Watering detected (%d -> %d %%)", lowest, soilPct);
     markWatered(true);
     waterWindowCount = 0;
   }
@@ -1531,8 +1555,17 @@ void sendResult(bool ok, const String &msg) {
   server.send(ok ? 200 : 400, "application/json", out);
 }
 
+// POST /api/watered            -> watered now
+// POST /api/watered?at=<unix>   -> watered at that time (e.g. a watering the camera missed)
 void handleWatered() {
-  markWatered(false);
+  long at = server.hasArg("at") ? server.arg("at").toInt() : 0;
+  if (at > 1700000000 && timeValid() && at <= (long)time(nullptr)) {
+    lastWatered = at;
+    dryAlertActive = false;
+    saveSettings();
+  } else {
+    markWatered(false);
+  }
   sendResult(true, "Watering logged");
 }
 
@@ -1645,6 +1678,8 @@ void handleData() {
     s["climate"] = sen.sensorFlags & GG_S_SHT45 ? "SHT45" : "DHT22";
     s["soil"] = sen.sensorFlags & GG_S_STEMMA ? "STEMMA" : "analog";
     s["i2cRecoveries"] = sen.i2cRecoveries;
+    if (sen.soilTemp10 != GG_NO_VAL) s["soilTemp"] = sen.soilTemp10 / 10.0f;
+    if (sen.soilMvRaw) s["soilMvRaw"] = sen.soilMvRaw;
     s["channel"] = sen.channel;
     s["wifi"] = (bool)(sen.flags & GG_F_WIFI);
     if (sen.ip) s["ip"] = IPAddress(sen.ip).toString();
