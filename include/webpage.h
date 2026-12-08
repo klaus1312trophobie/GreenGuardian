@@ -178,10 +178,17 @@ function leaf(){
 $('logo').innerHTML=leaf();$('bgleaf').innerHTML=leaf();
 
 function gauge(id,val,max,txt,unit,color,hint){
- const r=45,c=2*Math.PI*r,p=val==null?0:Math.max(0,Math.min(1,val/max));
- $(id).innerHTML=`<svg viewBox="0 0 110 110"><circle class="ring-bg" cx="55" cy="55" r="${r}"/>
- <circle class="ring" cx="55" cy="55" r="${r}" stroke="${color}" stroke-dasharray="${c*p} ${c}"/></svg>
- <div><div class="val">${txt}<span class="unit"> ${unit}</span></div><div class="hint">${hint}</div></div>`;
+ // built once, then only updated: the ring glides to the new value (CSS transition) and glows
+ const r=45,c=2*Math.PI*r,p=val==null?0:Math.max(0,Math.min(1,val/max)),el=$(id);
+ if(!el.querySelector('.ring')){el.innerHTML=`<svg viewBox="0 0 110 110"><circle class="ring-bg" cx="55" cy="55" r="${r}"/>
+ <circle class="ring" cx="55" cy="55" r="${r}" style="stroke-dasharray:0 ${c}"/></svg>
+ <div><div class="val"></div><div class="hint"></div></div>`;}
+ const ring=el.querySelector('.ring');
+ ring.setAttribute('stroke',color);el.querySelector('svg').style.filter='drop-shadow(0 0 5px '+color+')';
+ void ring.getBoundingClientRect();   // new ring: let it start at 0 so it visibly fills up
+ ring.style.strokeDasharray=(c*p)+' '+c;
+ el.querySelector('.val').innerHTML=txt+'<span class="unit"> '+unit+'</span>';
+ el.querySelector('.hint').textContent=hint;
 }
 const short=s=>s.replace('vegetative','veg.').replace('flowering','flower');
 const f=(v,d=1)=>v==null?'--':Number(v).toFixed(d);
@@ -227,11 +234,12 @@ function render(){
 }
 
 async function load(){
- try{const r=await fetch('/data');D=await r.json();render();$('conn').textContent='🟢 live';}
+ try{const r=await fetch('/data'),first=!D;D=await r.json();render();if(first&&H.length)chart();$('conn').textContent='🟢 live';}
  catch(e){$('conn').textContent='🔴 offline';}
 }
 async function loadHist(){try{H=await (await fetch('/history?hours=48')).json();chart();}catch(e){}}
 
+let HX=null;   // pointer position over the chart (CSS px), null = none
 function chart(){
  const cv=$('chart'),dpr=devicePixelRatio||1,W=cv.clientWidth,Ht=cv.clientHeight;
  cv.width=W*dpr;cv.height=Ht*dpr;const g=cv.getContext('2d');g.scale(dpr,dpr);
@@ -241,15 +249,45 @@ function chart(){
  if(H.length<2){g.fillText('Collecting data... (one point every 5 minutes)',pl+10,pt+h/2);return;}
  const t0=H[0][0],t1=H[H.length-1][0],useT=t0>0&&t1>t0;
  const X=(p,i)=>pl+(useT?(p[0]-t0)/(t1-t0):i/(H.length-1))*w,Y=v=>pt+h-h*Math.max(0,Math.min(100,v))/100;
+ // midnight: dashed line + date
+ if(useT){g.save();g.setLineDash([2,4]);g.strokeStyle='#ffffff2a';g.fillStyle='#8fae94';
+  for(const d=new Date(t0*1000);;){d.setHours(24,0,0,0);const m=d.getTime()/1000;if(m>=t1)break;const x=pl+(m-t0)/(t1-t0)*w;
+   g.beginPath();g.moveTo(x,pt);g.lineTo(x,pt+h);g.stroke();
+   const s=d.toLocaleDateString([],{weekday:'short',day:'2-digit',month:'2-digit'});g.fillText(s,Math.min(x+5,pl+w-g.measureText(s).width),pt+12);}
+  g.restore();}
  if(useT){g.fillStyle='#8fae94';for(let k=0;k<=4;k++){const t=t0+(t1-t0)*k/4,x=pl+w*k/4;const s=new Date(t*1000).toLocaleString([],t1-t0>86400?{weekday:'short',hour:'2-digit',minute:'2-digit'}:{hour:'2-digit',minute:'2-digit'});const tw=g.measureText(s).width;g.fillText(s,Math.max(pl,Math.min(x-tw/2,W-tw-2)),Ht-6);}}
  if(D){g.strokeStyle='#ff6b5b';g.setLineDash([5,5]);g.beginPath();g.moveTo(pl,Y(D.threshold));g.lineTo(pl+w,Y(D.threshold));g.stroke();g.setLineDash([]);}
+ // soil: soft green area under the line
+ const gr=g.createLinearGradient(0,pt,0,pt+h);gr.addColorStop(0,'#5fd06850');gr.addColorStop(1,'#5fd06800');
+ g.fillStyle=gr;g.beginPath();let last=null;
+ H.forEach((p,i)=>{if(p[1]==null){if(last!=null){g.lineTo(last,pt+h);g.closePath();}last=null;return;}
+  const x=X(p,i),y=Y(p[1]);if(last==null){g.moveTo(x,pt+h);g.lineTo(x,y);}else g.lineTo(x,y);last=x;});
+ if(last!=null){g.lineTo(last,pt+h);g.closePath();}
+ g.fill();
+ g.lineJoin='round';g.lineCap='round';
  [[1,'#5fd068'],[2,'#f5c542'],[3,'#58b8ff']].forEach(([k,c])=>{
   g.strokeStyle=c;g.lineWidth=2.2;g.beginPath();let on=false;
   H.forEach((p,i)=>{if(p[k]==null){on=false;return;}const x=X(p,i),y=Y(p[k]);on?g.lineTo(x,y):g.moveTo(x,y);on=true;});
   g.stroke();
  });
- if(H.length){const p=H[H.length-1];if(p[1]!=null){g.fillStyle='#5fd068';g.beginPath();g.arc(X(p,H.length-1),Y(p[1]),4,0,7);g.fill();}}
+ if(H.length){const p=H[H.length-1];if(p[1]!=null){g.save();g.shadowColor='#5fd068';g.shadowBlur=10;g.fillStyle='#5fd068';g.beginPath();g.arc(X(p,H.length-1),Y(p[1]),4,0,7);g.fill();g.restore();}}
+ // pointer: values at that time
+ if(HX!=null&&HX>=pl&&HX<=pl+w){
+  let bi=0,bd=1e9;H.forEach((p,i)=>{const dd=Math.abs(X(p,i)-HX);if(dd<bd){bd=dd;bi=i;}});
+  const p=H[bi],x=X(p,bi);
+  g.strokeStyle='#ffffff55';g.lineWidth=1;g.beginPath();g.moveTo(x,pt);g.lineTo(x,pt+h);g.stroke();
+  [[1,'#5fd068'],[2,'#f5c542'],[3,'#58b8ff']].forEach(([k,c])=>{if(p[k]!=null){g.fillStyle=c;g.beginPath();g.arc(x,Y(p[k]),3.5,0,7);g.fill();}});
+  const L=[p[0]?new Date(p[0]*1000).toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'}):'',
+   '💧 '+(p[1]??'--')+' %','🌡️ '+(p[2]!=null?p[2].toFixed(1):'--')+' °C','💨 '+(p[3]!=null?p[3].toFixed(1):'--')+' %'];
+  g.font='12px system-ui';const bw=Math.max(...L.map(l=>g.measureText(l).width))+18,bh=L.length*17+10;
+  let bx=x+12;if(bx+bw>pl+w)bx=x-12-bw;const by=pt+18;
+  g.fillStyle='#0b140de8';g.strokeStyle='#24402a';g.beginPath();g.roundRect?g.roundRect(bx,by,bw,bh,9):g.rect(bx,by,bw,bh);g.fill();g.stroke();
+  g.fillStyle='#e6f2e7';L.forEach((l,i)=>g.fillText(l,bx+9,by+19+i*17));
+ }
 }
+{const cv=$('chart'),hov=e=>{const r=cv.getBoundingClientRect(),q=e.touches?e.touches[0]:e;HX=q.clientX-r.left;chart();};
+ cv.addEventListener('mousemove',hov);cv.addEventListener('touchstart',hov,{passive:true});cv.addEventListener('touchmove',hov,{passive:true});
+ cv.addEventListener('mouseleave',()=>{HX=null;chart();});cv.addEventListener('touchend',()=>setTimeout(()=>{HX=null;chart();},4000));}
 
 // --- tent camera: the picture comes straight from the camera ESP32, this page only knows its IP ---
 let camNext=0,camFail=false;

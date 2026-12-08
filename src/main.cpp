@@ -198,13 +198,14 @@ float calcDewPoint(float t, float rh) {
   return b * g / (a - g);
 }
 
+// short names: the OLED has 21 characters per line (the dashboard uses the long ones)
 const char *vpdStage(float v) {
   if (isnan(v)) return "--";
-  if (v < 0.4f) return "too low - mold risk";
+  if (v < 0.4f) return "too low: mold risk";
   if (v < 0.8f) return "seedlings / clones";
-  if (v < 1.2f) return "vegetative sweet spot";
-  if (v < 1.6f) return "flowering sweet spot";
-  return "too high - plants stressed";
+  if (v < 1.2f) return "veg. sweet spot";
+  if (v < 1.6f) return "flower sweet spot";
+  return "too high: stress";
 }
 
 // 32 reads in mV spread over ~6 ms, sorted; the 8 lowest and 8 highest are dropped and the
@@ -661,9 +662,35 @@ const char *linkLabel() {
   return camLinkOk() ? "LINK" : " -- ";
 }
 
+// ---- trend memory for the display: one value per minute, last 2 hours ----
+constexpr int TR_N = 120;
+int16_t trTemp[TR_N], trHum[TR_N], trSoil[TR_N];   // temp/hum x10, soil %; GG_NO_VAL = none
+int trHead = 0, trCount = 0;
+
+void recordTrend() {
+  trTemp[trHead] = isnan(avgTemp) ? GG_NO_VAL : (int16_t)lroundf(avgTemp * 10);
+  trHum[trHead] = isnan(avgHum) ? GG_NO_VAL : (int16_t)lroundf(avgHum * 10);
+  trSoil[trHead] = soilPct < 0 ? GG_NO_VAL : soilPct;
+  trHead = (trHead + 1) % TR_N;
+  if (trCount < TR_N) trCount++;
+}
+
+inline int16_t trAt(const int16_t *r, int i) { return r[(trHead - trCount + i + TR_N) % TR_N]; }   // 0 = oldest
+
+// +1 rising, -1 falling, 0 steady: now against 15 minutes ago
+int trendOf(const int16_t *r, int16_t step) {
+  if (trCount < 16) return 0;
+  int16_t a = trAt(r, trCount - 16), b = trAt(r, trCount - 1);
+  if (a == GG_NO_VAL || b == GG_NO_VAL) return 0;
+  return b - a >= step ? 1 : (a - b >= step ? -1 : 0);
+}
+
 // ----------------------------------------------------------------------------
-//  OLED
+//  OLED (128x64, mounted upside down -> setRotation(2)). Pages: soil, temperature,
+//  humidity, VPD, leaf; each with an icon, a trend arrow, a 2 h mini graph and min/max.
 // ----------------------------------------------------------------------------
+constexpr int FOOT_Y = 55;           // footer text row (one pixel room for the burn-in shift)
+
 void centerText(const String &s, int y, int size) {
   int16_t x1, y1; uint16_t w, h;
   oled.setTextSize(size);
@@ -672,19 +699,181 @@ void centerText(const String &s, int y, int size) {
   oled.print(s);
 }
 
+// three bars = camera link, X = no link, W/w = in WiFi for an update (w: still connecting)
+void linkIcon(int x, int y) {
+  if (wifiMode) {
+    oled.setTextSize(1);
+    oled.setCursor(x + 2, y);
+    oled.print(WiFi.status() == WL_CONNECTED ? "W" : "w");
+  } else if (camLinkOk()) {
+    for (int i = 0; i < 3; i++) oled.fillRect(x + i * 3, y + 7 - (2 + i * 2), 2, 2 + i * 2, SSD1306_WHITE);
+  } else {
+    oled.drawLine(x + 1, y + 1, x + 6, y + 6, SSD1306_WHITE);
+    oled.drawLine(x + 1, y + 6, x + 6, y + 1, SSD1306_WHITE);
+  }
+}
+
 void header(const char *title) {
   oled.setTextSize(1);
   oled.setCursor(0, 0);
   oled.print(title);
-  oled.setCursor(104, 0);
-  oled.print(linkLabel());
-  oled.drawFastHLine(0, 10, 128, SSD1306_WHITE);
+  if (timeValid()) {                 // clock from the camera's NTP time
+    time_t now = time(nullptr);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    char b[6];
+    snprintf(b, sizeof(b), "%02d:%02d", lt.tm_hour, lt.tm_min);
+    oled.setCursor(85, 0);
+    oled.print(b);
+  }
+  linkIcon(118, 0);
+  // dotted separator, the dots swap every minute: each pixel is lit only half the time
+  for (int x = (millis() / 60000) & 1; x < 128; x += 2) oled.drawPixel(x, 10, SSD1306_WHITE);
 }
 
 void footerMinMax(float lo, float hi, int dec, const char *unit) {
-  oled.setTextSize(1);
   String s = "min " + fmt(lo, dec, unit) + "  max " + fmt(hi, dec, unit);
-  centerText(s, 56, 1);
+  centerText(s, FOOT_Y, 1);
+}
+
+// big value: integer part large, decimals + unit small (e.g. "24" ".1°C"), centered in x0..x1
+void bigValue(float v, int dec, const char *unit, int x0, int x1, int y) {
+  String big, small;
+  if (isnan(v)) {
+    big = "--";
+  } else {
+    String s = String(v, dec);
+    int dot = s.indexOf('.');
+    big = dot < 0 ? s : s.substring(0, dot);
+    small = dot < 0 ? String("") : s.substring(dot);
+  }
+  small += unit;
+  int wBig = big.length() * 18;
+  int wSmall = 0;
+  for (unsigned i = 0; i < small.length(); i++) wSmall += (uint8_t)small[i] == 248 ? 6 : 12;   // degree sign small
+  int x = x0 + (x1 - x0 - wBig - wSmall) / 2;
+  oled.setTextSize(3);
+  oled.setCursor(x, y);
+  oled.print(big);
+  x += wBig;
+  for (unsigned i = 0; i < small.length(); i++) {   // size 2, bottom-aligned with the big digits
+    bool deg = (uint8_t)small[i] == 248;
+    oled.setTextSize(deg ? 1 : 2);
+    oled.setCursor(x, deg ? y + 7 : y + 7);
+    oled.write(small[i]);
+    x += deg ? 6 : 12;
+  }
+}
+
+void trendArrow(int x, int y, int dir) {
+  if (dir > 0) oled.fillTriangle(x + 3, y, x, y + 5, x + 6, y + 5, SSD1306_WHITE);
+  else if (dir < 0) oled.fillTriangle(x, y, x + 6, y, x + 3, y + 5, SSD1306_WHITE);
+}
+
+// mini graph of the last 2 h in x0..x0+w-1, y0..y0+h-1. minRange keeps noise flat.
+void sparkline(const int16_t *r, int x0, int y0, int w, int h, int16_t minRange) {
+  int16_t lo = INT16_MAX, hi = INT16_MIN;
+  int n = 0;
+  for (int i = 0; i < trCount; i++) {
+    int16_t v = trAt(r, i);
+    if (v == GG_NO_VAL) continue;
+    lo = min(lo, v); hi = max(hi, v); n++;
+  }
+  for (int x = x0; x < x0 + w; x += 4) oled.drawPixel(x, y0 + h - 1, SSD1306_WHITE);   // dotted baseline
+  if (n < 2) return;
+  if (hi - lo < minRange) { int16_t mid = (hi + lo) / 2; lo = mid - minRange / 2; hi = lo + minRange; }
+  int px = -1, py = -1;
+  for (int i = 0; i < trCount; i++) {
+    int16_t v = trAt(r, i);
+    if (v == GG_NO_VAL) { px = -1; continue; }
+    int x = x0 + (TR_N - trCount + i) * (w - 1) / (TR_N - 1);     // right edge = now, 2 h wide
+    int y = y0 + (h - 1) - (int32_t)(v - lo) * (h - 1) / (hi - lo);
+    if (px >= 0) oled.drawLine(px, py, x, y, SSD1306_WHITE);
+    else oled.drawPixel(x, y, SSD1306_WHITE);
+    px = x; py = y;
+  }
+}
+
+// ---- icons (left column, x 2..21) ----
+// half widths of the drop shape: tip at ty, circle (cx, cy, r) below
+float dropHalf(int row, int ty, int cy, float r) {
+  float hw = 0;
+  if (row >= ty && row <= cy) hw = (row - ty) * r / (cy - ty);
+  float d = row - cy;
+  if (fabsf(d) <= r) hw = max(hw, sqrtf(r * r - d * d));
+  return hw;
+}
+
+// water drop, filled from the bottom to pct (hollow = just the outline)
+void dropIcon(int x, int y, int pct, bool hollow) {
+  const int cx = x + 9, ty = y, cy = y + 18;
+  const float ro = 8.5f, ri = 6.5f;
+  for (int row = ty; row <= cy + 9; row++) {
+    float ho = dropHalf(row, ty, cy, ro);
+    float hi = dropHalf(row, ty + 3, cy, ri);
+    if (ho < 0.5f) continue;
+    oled.drawFastHLine(lroundf(cx - ho), row, lroundf(2 * ho) + 1, SSD1306_WHITE);
+    bool filled = !hollow && pct >= 0 && row >= cy + ri - (ri + (cy - ty - 3)) * pct / 100.0f;
+    if (hi >= 0.5f && !filled) oled.drawFastHLine(lroundf(cx - hi), row, lroundf(2 * hi) + 1, SSD1306_BLACK);
+  }
+}
+
+// thermometer, mercury from 10 to 35 °C
+void thermoIcon(int x, int y, float t) {
+  const int cx = x + 9;
+  oled.drawRoundRect(cx - 3, y, 7, 22, 3, SSD1306_WHITE);
+  oled.fillCircle(cx, y + 24, 5, SSD1306_WHITE);
+  oled.fillRect(cx - 2, y + 19, 5, 4, SSD1306_BLACK);            // open the tube into the bulb
+  oled.drawFastVLine(cx - 3, y + 19, 2, SSD1306_WHITE);
+  oled.drawFastVLine(cx + 3, y + 19, 2, SSD1306_WHITE);
+  if (!isnan(t)) {
+    int top = y + 20 - lroundf(constrain((t - 10) / 25.0f, 0.0f, 1.0f) * 17);
+    oled.fillRect(cx - 1, top, 3, y + 23 - top, SSD1306_WHITE);
+  }
+  for (int i = 0; i < 4; i++) oled.drawFastHLine(cx + 5, y + 3 + i * 5, 2, SSD1306_WHITE);   // scale
+}
+
+// cloud with rain
+void cloudIcon(int x, int y) {
+  const int cx = x + 10, cy = y + 9;
+  oled.fillCircle(cx - 5, cy + 1, 4, SSD1306_WHITE);
+  oled.fillCircle(cx + 1, cy - 2, 6, SSD1306_WHITE);
+  oled.fillCircle(cx + 6, cy + 1, 4, SSD1306_WHITE);
+  oled.fillRect(cx - 5, cy + 1, 12, 5, SSD1306_WHITE);
+  int phase = (millis() / 250) % 3;                      // falling drops
+  for (int i = 0; i < 3; i++) {
+    int dx = cx - 5 + i * 5, dy = cy + 9 + ((phase + i) % 3) * 4;
+    oled.drawLine(dx, dy, dx - 1, dy + 2, SSD1306_WHITE);
+  }
+}
+
+// VPD dial: 0 .. 2 kPa over a half circle, ticks at the stage limits, sweet spot drawn thick
+void vpdGauge(int cx, int cy, int r, float vpd) {
+  auto pt = [&](float kpa, float rad, int &px, int &py) {
+    float a = PI - constrain(kpa, 0.0f, 2.0f) / 2.0f * PI;
+    px = cx + lroundf(cosf(a) * rad);
+    py = cy - lroundf(sinf(a) * rad);
+  };
+  for (float k = 0; k <= 2.0001f; k += 0.02f) {
+    int px, py;
+    pt(k, r, px, py);
+    oled.drawPixel(px, py, SSD1306_WHITE);
+    if (k >= 0.8f && k <= 1.6f) { pt(k, r - 1, px, py); oled.drawPixel(px, py, SSD1306_WHITE); pt(k, r - 2, px, py); oled.drawPixel(px, py, SSD1306_WHITE); }
+  }
+  for (float k : {0.4f, 0.8f, 1.2f, 1.6f}) {
+    int x1, y1, x2, y2;
+    pt(k, r + 1, x1, y1);
+    pt(k, r + 4, x2, y2);
+    oled.drawLine(x1, y1, x2, y2, SSD1306_WHITE);
+  }
+  if (!isnan(vpd)) {
+    int nx, ny;
+    pt(vpd, r - 5, nx, ny);
+    oled.drawLine(cx, cy, nx, ny, SSD1306_WHITE);
+    pt(vpd, r - 6, nx, ny);
+    oled.drawLine(cx + 1, cy, nx, ny, SSD1306_WHITE);
+  }
+  oled.fillCircle(cx, cy, 2, SSD1306_WHITE);
 }
 
 // One serrated leaflet, angle 0 = straight up
@@ -710,12 +899,17 @@ void drawLeaflet(int bx, int by, float angDeg, float len) {
   }
 }
 
-void drawLeafPage() {
+// grow = 0..1 (boot animation), sway in degrees (leaf page)
+void drawLeaf(float grow, float sway) {
   const int bx = 64, by = 44;
   const float leaflets[][2] = {{0, 30}, {-35, 26}, {35, 26}, {-70, 20}, {70, 20}, {-108, 11}, {108, 11}};
-  for (auto &l : leaflets) drawLeaflet(bx, by, l[0], l[1]);
-  oled.fillRect(bx - 1, by, 2, 10, SSD1306_WHITE);
-  centerText("~ stay green ~", 56, 1);
+  for (auto &l : leaflets) drawLeaflet(bx, by, l[0] + sway * (1 + fabsf(l[0]) / 60), l[1] * grow);
+  oled.fillRect(bx - 1, by, 2, lroundf(10 * grow), SSD1306_WHITE);
+}
+
+void drawLeafPage() {
+  drawLeaf(1, 4 * sinf(millis() * (2 * PI / 2600)));   // gentle sway, one cycle in 2.6 s
+  centerText("~ stay green ~", FOOT_Y, 1);
 }
 
 void renderPage(int page, bool blink) {
@@ -723,47 +917,50 @@ void renderPage(int page, bool blink) {
   oled.setTextColor(SSD1306_WHITE);
   switch (page) {
     case 0: {
+      bool dry = soilPct >= 0 && soilPct < alertThreshold;
       header("SOIL MOISTURE");
-      centerText(soilPct < 0 ? String("--") : String(soilPct) + "%", 16, 3);
+      dropIcon(2, 13, soilPct, dry && !blink);           // empty, blinking drop when it is time to water
+      bigValue(soilPct < 0 ? NAN : soilPct, 0, "%", 24, 118, 15);
+      if (soilPct >= 0) trendArrow(120, 18, trendOf(trSoil, 2));
       if (soilPct >= 0) {
-        oled.drawRect(4, 42, 120, 9, SSD1306_WHITE);
+        oled.drawRoundRect(4, 42, 120, 9, 3, SSD1306_WHITE);
         oled.fillRect(6, 44, 116 * soilPct / 100, 5, SSD1306_WHITE);
         int tx = 4 + 120 * alertThreshold / 100;
         oled.drawFastVLine(tx, 40, 13, SSD1306_WHITE);
       }
-      if (soilPct >= 0 && soilPct < alertThreshold) {
-        if (blink) centerText("!! WATER ME !!", 56, 1);
-      } else {
-        footerMinMax(mmSoil.lo, mmSoil.hi, 0, "%");
-      }
+      if (dry) { if (blink) centerText("!! WATER ME !!", FOOT_Y, 1); }
+      else footerMinMax(mmSoil.lo, mmSoil.hi, 0, "%");
       break;
     }
     case 1: {
       header("TEMPERATURE");
-      oled.setTextSize(3);
-      String v = fmt(avgTemp, 1);
-      int16_t x1, y1; uint16_t w, h;
-      oled.getTextBounds(v + "oC", 0, 0, &x1, &y1, &w, &h);
-      oled.setCursor((128 - w) / 2, 20);
-      oled.print(v);
-      oled.setTextSize(1);
-      oled.write(248);          // degree sign (cp437)
-      oled.setTextSize(3);
-      oled.print("C");
+      thermoIcon(2, 13, avgTemp);
+      char unit[3] = {(char)248, 'C', 0};
+      bigValue(avgTemp, 1, unit, 24, 118, 15);
+      if (!isnan(avgTemp)) trendArrow(120, 18, trendOf(trTemp, 4));
+      sparkline(trTemp, 26, 41, 98, 12, 10);
       footerMinMax(mmTemp.lo, mmTemp.hi, 1, "");
       break;
     }
     case 2:
       header("AIR HUMIDITY");
-      centerText(fmt(avgHum, 1, "%"), 20, 3);
+      cloudIcon(1, 14);
+      bigValue(avgHum, 1, "%", 24, 118, 15);
+      if (!isnan(avgHum)) trendArrow(120, 18, trendOf(trHum, 20));
+      sparkline(trHum, 26, 41, 98, 12, 20);
       footerMinMax(mmHum.lo, mmHum.hi, 0, "%");
       break;
     case 3: {
       float vpd = calcVpd(avgTemp, avgHum);
       header("VPD (LEAF)");
-      centerText(fmt(vpd, 2, ""), 16, 3);
-      centerText("kPa", 40, 1);
-      centerText(vpdStage(vpd), 54, 1);
+      vpdGauge(33, 48, 28, vpd);
+      oled.setTextSize(2);
+      oled.setCursor(70, 18);
+      oled.print(fmt(vpd, 2, ""));
+      oled.setTextSize(1);
+      oled.setCursor(76, 37);
+      oled.print("kPa");
+      centerText(vpdStage(vpd), FOOT_Y, 1);
       break;
     }
     default:
@@ -772,9 +969,26 @@ void renderPage(int page, bool blink) {
   }
 }
 
+// Burn-in protection: the whole picture moves by one pixel every 3 minutes (4 positions).
+// The rotation is 180°, so shifting the physical buffer left/up moves the picture right/down.
+void present() {
+  uint8_t *b = oled.getBuffer();
+  int phase = (millis() / 180000) % 4;
+  if (phase == 1 || phase == 2)
+    for (int p = 0; p < 8; p++) { memmove(b + p * 128, b + p * 128 + 1, 127); b[p * 128 + 127] = 0; }
+  if (phase >= 2)
+    for (int x = 0; x < 128; x++) {
+      uint64_t col = 0;
+      for (int p = 0; p < 8; p++) col |= (uint64_t)b[p * 128 + x] << (8 * p);
+      col >>= 1;
+      for (int p = 0; p < 8; p++) b[p * 128 + x] = col >> (8 * p);
+    }
+  oled.display();
+}
+
 void drawPage(int page, bool blink) {
   renderPage(page, blink);
-  oled.display();
+  present();
 }
 
 // page sequence: soil, temp, hum, vpd, soil, temp, hum, vpd, leaf ...
@@ -806,7 +1020,8 @@ inline uint8_t dissolveRank(int x, int y) {   // fixed pseudo-random order of th
 }
 
 void startTransition(int fromPage, int toPage, bool blink) {
-  memcpy(fbFrom, oled.getBuffer(), sizeof(fbFrom));   // what is on screen right now
+  renderPage(fromPage, blink);                        // what is on screen right now (unshifted)
+  memcpy(fbFrom, oled.getBuffer(), sizeof(fbFrom));
   renderPage(toPage, blink);
   memcpy(fbTo, oled.getBuffer(), sizeof(fbTo));
   if (fromPage == 4 || toPage == 4) trType = TR_DISSOLVE;   // leaf page fades in / out
@@ -845,16 +1060,22 @@ void stepTransition() {
     memcpy(oled.getBuffer(), fbTo, sizeof(fbTo));   // land exactly on the new page
     trStep = -1;
   }
-  oled.display();
+  present();
 }
 
 void bootScreen(const String &line) {
   if (!oledOk) return;
-  oled.clearDisplay();
-  drawLeafPage();
-  oled.fillRect(0, 54, 128, 10, SSD1306_BLACK);
-  centerText(line, 56, 1);
-  oled.display();
+  static bool grown = false;
+  for (int f = grown ? 16 : 0; f <= 16; f++) {      // the first time, the leaf grows in
+    float g = f / 16.0f;
+    oled.clearDisplay();
+    drawLeaf(1 - (1 - g) * (1 - g) * (1 - g), 0);
+    oled.fillRect(0, FOOT_Y - 1, 128, 64 - FOOT_Y + 1, SSD1306_BLACK);
+    centerText(line, FOOT_Y, 1);
+    oled.display();
+    if (!grown) delay(35);
+  }
+  grown = true;
 }
 
 // ----------------------------------------------------------------------------
@@ -966,7 +1187,7 @@ void checkHeap() {
 }
 
 void loop() {
-  static uint32_t tSample = 0, tPage = 0, tRedraw = 0, tSend = 0, tLink = 0, tPersist = 0, tHeap = 0;
+  static uint32_t tSample = 0, tPage = 0, tRedraw = 0, tSend = 0, tLink = 0, tPersist = 0, tHeap = 0, tTrend = 0;
   uint32_t now = millis();
 
   feedWdt();
@@ -977,6 +1198,7 @@ void loop() {
 
   stage(12);
   if (now - tSample >= 1000) { tSample = now; sampleSensors(); }
+  if (samples >= AVG_N && (now - tTrend >= 60000 || !trCount)) { tTrend = now; recordTrend(); }
   stage(13);
   if (sendNow || now - tSend >= GG_STATE_PERIOD_MS) { sendNow = false; tSend = now; sendState(); }
   if (restartAt && (int32_t)(now - restartAt) >= 0) { delay(100); ggRestart("requested by dashboard"); }
@@ -991,9 +1213,13 @@ void loop() {
     }
     if (trStep >= 0) {
       if (now - trLastMs >= TR_FRAME_MS) { trLastMs = now; stepTransition(); tRedraw = now; }
-    } else if (now - tRedraw >= 500) {
-      tRedraw = now;
-      drawPage(PAGE_SEQ[pageSeqIdx], (now / 500) % 2);
+    } else {
+      int pg = PAGE_SEQ[pageSeqIdx];
+      uint32_t every = pg == 4 ? 60 : (pg == 2 ? 125 : 500);   // leaf sways, rain falls
+      if (now - tRedraw >= every) {
+        tRedraw = now;
+        drawPage(pg, (now / 500) % 2);
+      }
     }
   }
 
