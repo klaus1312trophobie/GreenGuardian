@@ -149,7 +149,6 @@ footer{text-align:center;color:var(--mut);font-size:.8rem;margin:22px 0 6px}
   <button class="big" onclick="post('/api/calibrate?type=wet','Did you just water thoroughly? The current reading will become 100%.')">💧 Just watered<small>&rarr; current reading = 100%</small></button>
   <div class="kv"><span>Last watered</span><span id="lastW">--</span></div>
   <div class="kv"><span>Sensor value</span><span id="raw">--</span></div>
-  <div class="kv"><span>Temperature correction</span><span id="tcorr">--</span></div>
   <div class="kv"><span>Dry (0%) / Wet (100%)</span><span id="cal">--</span></div>
   <div class="btns">
   <button class="alt" onclick="post('/api/watered')">📝 Log watering</button>
@@ -290,8 +289,6 @@ function render(){
  $('mmSince').textContent=m.since?new Date(m.since*1000).toLocaleString():'boot';
  const s=d.sensor||{},stemma=s.soil==='STEMMA',su=stemma?' counts':' mV';
  $('raw').textContent=d.soilRaw==null?'--':f(d.soilRaw,0)+su;$('cal').textContent=d.dryRaw+' / '+d.wetRaw+su;
- const tc=!stemma&&s.soilMvRaw!=null&&d.soilRaw!=null?Math.round(d.soilRaw-s.soilMvRaw):null;
- $('tcorr').textContent=tc==null?'--':(tc>0?'+':'')+tc+' mV (soil ≈ '+f(s.soilTemp)+' °C, ref. 24 °C)';
  $('lastW').textContent=ago(d.lastWatered,d.now);
  if(document.activeElement!==$('thr'))$('thr').value=th;
  if(document.activeElement!==$('rep'))$('rep').value=d.reportHour;

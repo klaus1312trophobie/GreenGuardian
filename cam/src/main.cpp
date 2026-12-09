@@ -1269,9 +1269,13 @@ constexpr uint32_t DRY_REMINDER_MS = 6UL * 3600UL * 1000UL;  // remind every 6 h
 bool hotAlertActive = false, coldAlertActive = false;
 
 // Watering detection: soil % every 30 s over the last 15 minutes; a rise of WATER_RISE points
-// counts as watering. Across a gap (camera restart, sensor away) the first value is compared
-// with the last one in the history, so a watering during the gap is not missed either.
-constexpr int WATER_WIN = 30, WATER_RISE = 12;
+// that ends above WATER_MIN_PCT counts as watering. Across a gap (camera restart, sensor away)
+// the first value is compared with the last one in the history, so a watering during the gap
+// is not missed either.
+// Moving the sensor makes the reading dip and come back (twice on 9 Dec: 86 -> 98 and 68 -> 81),
+// so a rise only counts if it ends above 90 % and the soil was not already above 90 % in the
+// hour before (soil does not dry out by 12 points within an hour, a dip like that is the sensor).
+constexpr int WATER_WIN = 30, WATER_RISE = 12, WATER_MIN_PCT = 90;
 int waterWindow[WATER_WIN];
 int waterWindowIdx = 0, waterWindowCount = 0;
 bool waterGapChecked = false;
@@ -1394,6 +1398,18 @@ void loadHistory() {
   Serial.printf("History restored: %d points\n", histCount);
 }
 
+// true if a history point 15..75 min old shows more than WATER_MIN_PCT (= the soil was wet already)
+bool wasWetRecently() {
+  if (!timeValid()) return false;
+  uint32_t now = time(nullptr);
+  for (int i = 1; i <= histCount; i++) {
+    const HistPoint &p = hist[(histHead - i + HIST_N) % HIST_N];
+    if (!p.t || now - p.t > 75UL * 60UL) break;
+    if (p.soil != NO_VAL && now - p.t >= 15UL * 60UL && p.soil > WATER_MIN_PCT) return true;
+  }
+  return false;
+}
+
 void checkWatering() {
   if (soilPct < 0 || !sensorReady()) {        // gap: start over, compare with the history later
     waterWindowCount = 0;
@@ -1408,7 +1424,7 @@ void checkWatering() {
       const HistPoint &p = hist[(histHead - i + HIST_N) % HIST_N];
       if (!p.t || now - p.t > 6UL * 3600UL) break;
       if (p.soil == NO_VAL || now - p.t < 180) continue;
-      if (soilPct - p.soil >= WATER_RISE && !recentlyLogged) {
+      if (soilPct > WATER_MIN_PCT && soilPct - p.soil >= WATER_RISE && !recentlyLogged) {
         logEvent("Watering detected after a gap (%d -> %d %%)", p.soil, soilPct);
         markWatered(true);
         return;
@@ -1421,7 +1437,7 @@ void checkWatering() {
   if (waterWindowCount < WATER_WIN) waterWindowCount++;
   int lowest = 101;
   for (int i = 0; i < waterWindowCount; i++) lowest = min(lowest, waterWindow[(waterWindowIdx - 1 - i + WATER_WIN) % WATER_WIN]);
-  if (soilPct - lowest >= WATER_RISE && !recentlyLogged) {
+  if (soilPct > WATER_MIN_PCT && soilPct - lowest >= WATER_RISE && !recentlyLogged && !wasWetRecently()) {
     logEvent("Watering detected (%d -> %d %%)", lowest, soilPct);
     markWatered(true);
     waterWindowCount = 0;
@@ -1678,8 +1694,6 @@ void handleData() {
     s["climate"] = sen.sensorFlags & GG_S_SHT45 ? "SHT45" : "DHT22";
     s["soil"] = sen.sensorFlags & GG_S_STEMMA ? "STEMMA" : "analog";
     s["i2cRecoveries"] = sen.i2cRecoveries;
-    if (sen.soilTemp10 != GG_NO_VAL) s["soilTemp"] = sen.soilTemp10 / 10.0f;
-    if (sen.soilMvRaw) s["soilMvRaw"] = sen.soilMvRaw;
     s["channel"] = sen.channel;
     s["wifi"] = (bool)(sen.flags & GG_F_WIFI);
     if (sen.ip) s["ip"] = IPAddress(sen.ip).toString();

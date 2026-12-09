@@ -102,8 +102,8 @@ struct GgState {
   uint32_t build;            // firmware build id (gg_build.h)
   uint8_t sensorFlags;       // GG_S_* : which sensors are in use
   uint16_t i2cRecoveries;    // times the I2C bus had to be freed
-  int16_t soilTemp10;        // estimated soil temperature x10 (smoothed air temperature), GG_NO_VAL = none
-  uint16_t soilMvRaw;        // soil reading before the temperature compensation (soilMv is after)
+  int16_t soilTemp10;        // unused (soil temperature compensation was removed), always GG_NO_VAL
+  uint16_t soilMvRaw;        // unused, always 0
 };
 
 struct GgCtrl {

@@ -327,18 +327,7 @@ int readSoilRaw() {
 // Exponential moving average for the shown soil value (~20 s time constant at 1 sample/s).
 // Soil moisture changes slowly, so this only removes jitter; watering still shows within a minute.
 constexpr float SOIL_EMA_ALPHA = 0.05f;
-float soilEma = NAN;              // smoothed reading as measured
-
-// Temperature compensation of the capacitive (analog) sensor: it reads "wetter" when it gets
-// colder - every night after lights-off the soil seemed to take up water (+3 % without watering).
-// The soil follows the air with a lag, so the air temperature is smoothed with a 1 h time
-// constant (soilTemp), and every reading is referred to SOIL_TREF_C. Coefficient from a fit over
-// the night of 7/8 Dec 2026 (6-8 mV per °C, depending on the assumed lag).
-constexpr float SOIL_TC_MV_PER_C = 6.5f;
-constexpr float SOIL_TREF_C = 24.0f;
-constexpr float SOIL_T_TAU_S = 3600.0f;
-float soilTemp = NAN;
-float soilComp() { return stemmaOk || isnan(soilTemp) ? 0 : SOIL_TC_MV_PER_C * (soilTemp - SOIL_TREF_C); }
+float soilEma = NAN;
 
 // Outlier filter: a sample that jumps further than maxJump from the last accepted one is
 // dropped, unless the new level holds for SPIKE_CONFIRM samples in a row (real change,
@@ -545,8 +534,7 @@ void sampleSensors() {
 
   avgTemp = tempRing.avg();
   avgHum = humRing.avg();
-  if (!isnan(avgTemp)) soilTemp = isnan(soilTemp) ? avgTemp : soilTemp + (avgTemp - soilTemp) / SOIL_T_TAU_S;
-  avgRaw = soilEma - soilComp();      // referred to SOIL_TREF_C
+  avgRaw = soilEma;
   soilPct = rawToPctSteady(avgRaw, soilPct);
 
   // only track min/max once the 10 s window is full
@@ -686,8 +674,8 @@ void sendState() {
   s.fallbacks = fallbacks;
   s.build = GG_BUILD;
   s.sensorFlags = (shtOk ? GG_S_SHT45 : 0) | (stemmaOk ? GG_S_STEMMA : 0);
-  s.soilTemp10 = to10(soilTemp);
-  s.soilMvRaw = isnan(soilEma) ? 0 : (uint16_t)lroundf(soilEma);
+  s.soilTemp10 = GG_NO_VAL;          // temperature compensation removed, fields unused
+  s.soilMvRaw = 0;
   s.i2cRecoveries = i2cRecoveries;
   // unicast once the camera is known (gives a delivery report); broadcast while it is lost,
   // so a replaced camera is found as well
@@ -751,14 +739,12 @@ void runCommand(uint8_t cmd, int16_t arg) {
       // calibrate on the 10 s mean (the EMA may still be catching up right after watering)
       float ring = rawRing.avg();
       if (samples < AVG_N || isnan(ring)) { ackResult = GG_RES_WARMING_UP; return; }
-      float comp = soilComp();          // calibration points are stored temperature-compensated too
-      int raw = lroundf(ring - comp);
+      int raw = lroundf(ring);
       ackValue = raw;
       bool wet = cmd == GG_CMD_CAL_WET;
       if (abs(raw - (wet ? dryRaw : wetRaw)) < 150) { ackResult = GG_RES_TOO_CLOSE; return; }
       (wet ? wetRaw : dryRaw) = raw;
-      soilEma = ring;
-      avgRaw = ring - comp;
+      soilEma = avgRaw = ring;
       saveSettings();
       soilPct = rawToPct(avgRaw);
       ackResult = GG_RES_OK;
